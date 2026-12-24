@@ -100,22 +100,25 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
 
     def test_scheduled_jobs_match_all_34_active_github_workflows(self):
         workflows = _discover_scheduled_workflows()
-        # Four GHA schedules intentionally paused on main & develop (manual
-        # dispatch / Cloud Scheduler specs remain intact).
+        # Six GHA schedules intentionally off (manual dispatch / Cloud
+        # Scheduler specs remain intact). The owner keeps the digest, the
+        # roll-up and the AI batch off; the monthly two wait for the owner.
         paused_gha_workflows = {
+            "ai-batch-overnight.yml": "ai-batch-overnight",
             "check-cron-health.yml": "check-cron-health",
             "daily-admin-digest.yml": "send-admin-digest",
-            "daily-new-gig-digest.yml": "send-new-gig-digest",
-            "daily-recap-reminders.yml": "send-recap-reminders",
+            "daily-retail-rollup.yml": "send-daily-retail-rollup",
+            "monthly-executive-snapshot.yml": "send-monthly-executive-snapshots",
+            "send-scheduled-client-reports.yml": "send-scheduled-client-reports",
         }
-        self.assertEqual(len(workflows), 45)
+        self.assertEqual(len(workflows), 37)
         self.assertTrue(set(workflows.keys()).isdisjoint(paused_gha_workflows.keys()))
 
-        # 54 Cloud Scheduler jobs = 49 workflow-backed (45 active GHA + 4 paused GHA)
+        # 48 Cloud Scheduler jobs = 43 workflow-backed (37 active GHA + 6 paused GHA)
         # + 2 additional sales-assist renewal jobs (sharing sales-assist.yml)
         # + 3 Cloud Scheduler-native crons
         # (check-pilot-lifecycle, generate-faq-proposals, send-overdue-invoice-reminders).
-        self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 54)
+        self.assertEqual(len(sync_cloud_scheduler.SCHEDULED_JOBS), 48)
         by_workflow: dict[str, list[sync_cloud_scheduler.CronJobSpec]] = {}
         for job in sync_cloud_scheduler.SCHEDULED_JOBS:
             if job.workflow_file:
@@ -125,7 +128,7 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
             set(workflows.keys()) | set(paused_gha_workflows.keys()),
         )
 
-        # 51 unique /internal/cron/* endpoints (48 from workflows + 3 scheduler-native).
+        # 45 unique /internal/cron/* endpoints (42 from workflows + 3 scheduler-native).
         workflow_slugs = {s for info in workflows.values() for s in info["slugs"]}
         workflow_slugs.update(paused_gha_workflows.values())
         workflow_slugs.add("refresh-product-knowledge")
@@ -135,8 +138,8 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
             "send-overdue-invoice-reminders",
         }
         spec_slugs = {job.slug for job in sync_cloud_scheduler.SCHEDULED_JOBS}
-        self.assertEqual(len(workflow_slugs), 48)
-        self.assertEqual(len(spec_slugs), 51)
+        self.assertEqual(len(workflow_slugs), 42)
+        self.assertEqual(len(spec_slugs), 45)
         self.assertEqual(spec_slugs, workflow_slugs | scheduler_native_slugs)
 
         for wf_name, info in workflows.items():
@@ -152,15 +155,6 @@ class TestCloudSchedulerSyncParity(SimpleTestCase):
                 for spec in specs:
                     self.assertEqual([spec.slug], info["slugs"], wf_name)
                     self.assertIn(spec.schedule, info["crons"], wf_name)
-            elif wf_name == "daily-retail-rollup.yml":
-                self.assertEqual(len(specs), 1)
-                spec = specs[0]
-                self.assertEqual([spec.slug], info["slugs"], wf_name)
-                self.assertEqual(
-                    info["crons"],
-                    ["0 19 * * *", "0 20 * * *", "0 21 * * *"],
-                )
-                self.assertEqual(spec.schedule, "0 19,20,21 * * *")
             else:
                 self.assertEqual(len(specs), 1, wf_name)
                 spec = specs[0]

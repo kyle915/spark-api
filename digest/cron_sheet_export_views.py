@@ -17,7 +17,7 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from digest.cron_core import _check_secret, _concise_exc
+from digest.cron_core import _check_secret, _concise_exc, locked_answer
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +28,10 @@ def _call_command(*args, **kwargs):
     return cron_views.call_command(*args, **kwargs)
 
 
-def _cron_advisory_lock(lock_name: str):
+def _cron_advisory_lock(lock_name: str, **options: bool):
     from digest import cron_views
 
-    return cron_views.cron_advisory_lock(lock_name)
+    return cron_views.cron_advisory_lock(lock_name, **options)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -83,19 +83,22 @@ class ExportRecapsToSheetView(View):
             cmd_args += ["--apply"]
 
         out = io.StringIO()
-        try:
-            _call_command("export_recaps_to_sheet", *cmd_args, stdout=out)
-        except Exception as exc:
-            logger.exception("export-recaps-to-sheet cron failed")
-            return JsonResponse(
-                {
-                    "ok": False,
-                    "error": "command-failed",
-                    "exception": _concise_exc(exc),
-                    "log": out.getvalue(),
-                },
-                status=500,
-            )
+        with _cron_advisory_lock("export-recaps-to-sheet") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                _call_command("export_recaps_to_sheet", *cmd_args, stdout=out)
+            except Exception as exc:
+                logger.exception("export-recaps-to-sheet cron failed")
+                return JsonResponse(
+                    {
+                        "ok": False,
+                        "error": "command-failed",
+                        "exception": _concise_exc(exc),
+                        "log": out.getvalue(),
+                    },
+                    status=500,
+                )
         return JsonResponse(
             {
                 "ok": True,
@@ -143,14 +146,17 @@ class ExportLdSummaryView(View):
             cmd_args.append("--apply")
 
         out = io.StringIO()
-        try:
-            _call_command("export_ld_summary_to_sheet", *cmd_args, stdout=out)
-        except Exception as exc:
-            logger.exception("export-ld-summary cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "exception": _concise_exc(exc), "log": out.getvalue()},
-                status=500,
-            )
+        with _cron_advisory_lock("export-ld-summary") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                _call_command("export_ld_summary_to_sheet", *cmd_args, stdout=out)
+            except Exception as exc:
+                logger.exception("export-ld-summary cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "exception": _concise_exc(exc), "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "log": out.getvalue()})
 
     def post(self, request: HttpRequest) -> HttpResponse:
@@ -1039,7 +1045,7 @@ class WeeklyMileageReportView(View):
 
     Emails the prior Mon-Sun week's mileage reimbursement summary + CSV
     (weekly_mileage_report command). Scheduled Mondays 13:00 UTC; params:
-    week_ending (Sunday YYYY-MM-DD, for reruns), dry_run.
+    week_ending (Sunday YYYY-MM-DD, sends that week again), dry_run.
     """
 
     def _run(self, request: HttpRequest) -> HttpResponse:
@@ -1060,7 +1066,10 @@ class WeeklyMileageReportView(View):
 
         out = io.StringIO()
         try:
-            _call_command("weekly_mileage_report", *cmd_args, stdout=out)
+            with _cron_advisory_lock("weekly-mileage-report", needed=not (dry_run or week_ending)) as acquired:
+                if not acquired:
+                    return locked_answer()
+                _call_command("weekly_mileage_report", *cmd_args, stdout=out)
         except Exception as exc:
             logger.exception("weekly-mileage-report cron failed")
             return JsonResponse(
@@ -1111,14 +1120,17 @@ class ExportLdRecapsView(View):
             cmd_args.append("--apply")
 
         out = io.StringIO()
-        try:
-            _call_command("export_ld_recaps_to_sheet", *cmd_args, stdout=out)
-        except Exception as exc:
-            logger.exception("export-ld-recaps cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "exception": _concise_exc(exc), "log": out.getvalue()},
-                status=500,
-            )
+        with _cron_advisory_lock("export-ld-recaps") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                _call_command("export_ld_recaps_to_sheet", *cmd_args, stdout=out)
+            except Exception as exc:
+                logger.exception("export-ld-recaps cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "exception": _concise_exc(exc), "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "log": out.getvalue()})
 
     def post(self, request: HttpRequest) -> HttpResponse:

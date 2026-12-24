@@ -1,15 +1,17 @@
 name: Monthly executive snapshot briefs
 
-# Fires `/internal/cron/send-monthly-executive-snapshots` on Cloud Run on the
-# 1st of each month (15:30 UTC). Generates each opted-in brand's Executive
+# Fires `/internal/cron/send-monthly-executive-snapshots` on Cloud Run, by hand
+# only (see below). Generates each opted-in brand's Executive
 # Snapshot email + PDF brief (KPIs vs. prior month, top 5 converting doors,
 # Shelf OSA & price-drift callouts, top 3 shopper themes, 4 best field photos).
 #
 # SAFE — OPT-IN OFF by default (`ExecutiveSnapshotConfig.enabled = False`).
+#
+# No schedule: this email has never gone out by itself, and somebody has to
+# count who would get it and ask the owner first (December 2026). To start it,
+# switch on the group "monthly" (docs/scheduled-jobs.md).
 
 on:
-  schedule:
-    - cron: "30 15 1 * *"
   workflow_dispatch:
     inputs:
       month:
@@ -21,9 +23,9 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "Generate + log recipients, but send no email"
+        description: "Practice run: list who would get it, send nothing. false = email clients"
         required: false
-        default: "false"
+        default: "true"
         type: choice
         options:
           - "false"
@@ -49,7 +51,7 @@ jobs:
           CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
           MONTH: ${{ github.event.inputs.month || '' }}
           TENANT: ${{ github.event.inputs.tenant || '' }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
           FORCE: ${{ github.event.inputs.force || 'false' }}
         run: |
           set -euo pipefail

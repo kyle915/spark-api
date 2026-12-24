@@ -3,6 +3,7 @@ import functools
 from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 
+from digest.cron_core import job_ran
 from digest.models import record_cron_run
 
 from .cron_views import AbuseUsageWatchView
@@ -12,7 +13,7 @@ def _heartbeat(view):
     @functools.wraps(view)
     def wrapped(request, *args, **kwargs):
         response = view(request, *args, **kwargs)
-        if getattr(response, "status_code", 0) not in (401, 403):
+        if job_ran(request, response):
             record_cron_run("abuse-usage-watch", status=response.status_code)
         return response
 

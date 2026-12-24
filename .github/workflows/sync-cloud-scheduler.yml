@@ -3,7 +3,8 @@ name: Sync Cloud Scheduler
 # Creates, updates, pauses, resumes or removes NAMED jobs on Google Cloud
 # Scheduler via `scripts/sync_cloud_scheduler.py`. Shows the exact commands and
 # changes nothing unless `apply` is ticked. With no job names it prints which
-# jobs may move and why the others stay.
+# jobs may move and why the others stay. A new job is created paused: run this
+# again with `action: resume` to start it.
 #
 # Run it from `develop` (the script lives there):
 #   gh workflow run sync-cloud-scheduler.yml --ref develop -f jobs=auto-clock-out
@@ -19,6 +20,11 @@ on:
         required: false
         default: ""
         type: string
+      group:
+        description: "One group of planned jobs, instead of names"
+        required: false
+        default: ""
+        type: string
       action:
         description: "What to do with them"
         required: false
@@ -29,11 +35,6 @@ on:
           - pause
           - resume
           - delete
-      release:
-        description: "Named jobs whose waiting condition has been met"
-        required: false
-        default: ""
-        type: string
       apply:
         description: "Really do it (false = preview only)"
         required: false
@@ -65,14 +66,14 @@ jobs:
       - name: Run Cloud Scheduler sync
         env:
           INPUT_JOBS: ${{ inputs.jobs }}
+          INPUT_GROUP: ${{ inputs.group }}
           INPUT_ACTION: ${{ inputs.action }}
-          INPUT_RELEASE: ${{ inputs.release }}
           INPUT_APPLY: ${{ inputs.apply }}
         run: |
           set -euo pipefail
           ARGS=()
           if [ -n "${INPUT_JOBS}" ]; then ARGS+=("--jobs=${INPUT_JOBS}"); fi
+          if [ -n "${INPUT_GROUP}" ]; then ARGS+=("--group=${INPUT_GROUP}"); fi
           if [ "${INPUT_ACTION}" != "sync" ]; then ARGS+=("--${INPUT_ACTION}"); fi
-          if [ -n "${INPUT_RELEASE}" ]; then ARGS+=("--release=${INPUT_RELEASE}"); fi
           if [ "${INPUT_APPLY}" = "true" ]; then ARGS+=("--apply"); fi
           python3 scripts/sync_cloud_scheduler.py "${ARGS[@]}"

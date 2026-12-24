@@ -2,8 +2,9 @@
 
 SAFE DEFAULT — OPT-IN OFF. Only ``WorkspaceProfile.buyer_weekly_digest_enabled``
 tenants receive mail. Quiet weeks (no visits / rows) are skipped unless
-``--force``. Distinct from ``send_client_weekly_digest`` (field-marketing
-activity rollup).
+``--force``. A tenant gets one a week, however often this runs; a run with a
+failure ends in an error, and the next one sends only what did not go out.
+Distinct from ``send_client_weekly_digest`` (field-marketing activity rollup).
 
 Usage:
     python manage.py send_weekly_buyer_digest
@@ -102,7 +103,7 @@ class Command(BaseCommand):
         enabled = 0
         sent = 0
         skipped = 0
-        failed = 0
+        failed: list[int] = []
 
         for profile in profiles.iterator():
             enabled += 1
@@ -126,7 +127,7 @@ class Command(BaseCommand):
                         f"visits={result.get('total_visits', '?')}."
                     )
                 elif status == "failed_send":
-                    failed += 1
+                    failed.append(tenant.id)
                     self.stdout.write(
                         self.style.ERROR(
                             f"  - {tenant.name} (id={tenant.id}): FAIL — "
@@ -140,7 +141,7 @@ class Command(BaseCommand):
                         f"  - {tenant.name} (id={tenant.id}): SKIP — {status}."
                     )
             except Exception:
-                failed += 1
+                failed.append(tenant.id)
                 logger.exception(
                     "Weekly buyer digest failed for tenant=%s (%s).",
                     tenant.id,
@@ -154,6 +155,12 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"Done. enabled={enabled} sent={sent} "
-                f"skipped={skipped} failed={failed}."
+                f"skipped={skipped} failed={len(failed)}."
             )
         )
+        if failed:
+            raise CommandError(
+                f"{len(failed)} buyer digest(s) failed "
+                f"(tenant ids {', '.join(map(str, failed))}). Each error is in the "
+                "log. Start the job again to send only the ones that did not go out."
+            )

@@ -12,6 +12,7 @@ from email import encoders
 from email.mime.base import MIMEBase
 
 import django_rq
+import requests
 import resend
 from asgiref.sync import sync_to_async
 
@@ -20,7 +21,10 @@ from django.template.loader import get_template as django_get_template
 from django.template import Template
 from django_rq import job
 from django.core.mail import EmailMultiAlternatives
+from resend.exceptions import ResendError
+from resend.http_client_requests import RequestsClient
 from rq import Retry
+from urllib3.exceptions import NewConnectionError
 
 from utils import security_log
 from utils.email_suppression import filter_suppressed_recipients
@@ -31,6 +35,32 @@ from utils.queues import Queues, rq_is_enabled
 resend.api_key = settings.RESEND_API_KEY
 
 logger = logging.getLogger(__name__)
+
+
+class _Refused(RuntimeError):
+    """Resend, or a server in front of it, said no to the request (4xx)."""
+
+
+class _ResendClient(RequestsClient):
+    """The library drops the HTTP status, so a server error is raised here.
+
+    A 5xx can come from a server in between, after Resend took the email. It is
+    treated like an answer that never came: tried again with the same key, and
+    never taken as a refusal.
+    """
+
+    def request(self, method, url, headers, json=None):
+        content, status, answer_headers = super().request(method, url, headers, json)
+        if status >= 500:
+            raise RuntimeError(f"Resend answered with HTTP {status}")
+        if status >= 400 and "application/json" not in answer_headers.get(
+            "Content-Type", ""
+        ):
+            raise _Refused(f"Resend answered with HTTP {status}")
+        return content, status, answer_headers
+
+
+resend.default_http_client = _ResendClient()
 
 # RFC 2606 / docs placeholders. Resend rejects these with ValidationError
 # ("use our testing email address instead of domains like example.com") and
@@ -369,9 +399,30 @@ _RESEND_RETRY_WAITS = (1.0, 3.0)
 
 
 def _is_resend_transport_error(exc: Exception) -> bool:
-    """True when the request never got an answer (timeout, connection
-    dropped), as opposed to Resend answering with a rejection."""
+    """True when the request got no usable answer (timeout, connection
+    dropped, server error), as opposed to Resend answering with a rejection."""
     return getattr(exc, "error_type", None) == "HttpClientError"
+
+
+def _never_taken(exc: BaseException) -> bool:
+    """True when the failed request never reached Resend, or was refused."""
+    link: BaseException | None = exc
+    while link is not None:
+        if isinstance(link, (requests.ConnectTimeout, NewConnectionError, _Refused)):
+            return True
+        link = link.__cause__ or link.__context__
+    return False
+
+
+def may_have_gone_out(exc: BaseException) -> bool:
+    """True when a failed send may have reached the person anyway: Resend was
+    given the message, and its answer never came, was a server error or could
+    not be read. Sending it again could be a second copy."""
+    return bool(getattr(exc, "may_have_gone_out", False)) or (
+        isinstance(exc, ResendError)
+        and str(exc.code).startswith("5")
+        and not _never_taken(exc)
+    )
 
 
 def _send_with_retry(params, kind: str = ""):
@@ -383,18 +434,21 @@ def _send_with_retry(params, kind: str = ""):
     Rejections (bad key, invalid address) are not retried.
     """
     options = {"idempotency_key": f"spark-{uuid.uuid4()}"}
-    for wait in _RESEND_RETRY_WAITS:
+    unsure = False
+    for wait in (*_RESEND_RETRY_WAITS, None):
         try:
             return resend.Emails.send(params, options)
         except Exception as exc:
-            if not _is_resend_transport_error(exc):
+            # One try without an answer is enough, whatever the last one says.
+            unsure = unsure or may_have_gone_out(exc)
+            if wait is None or not _is_resend_transport_error(exc):
+                setattr(exc, "may_have_gone_out", unsure)
                 raise
             logger.warning(
                 "Resend unreachable for kind=%s, trying again in %ss: %s",
                 kind, wait, exc,
             )
             time.sleep(wait)
-    return resend.Emails.send(params, options)
 
 
 def _email_line(envelope: Envelope, count: int, send_id) -> None:

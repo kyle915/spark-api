@@ -64,9 +64,10 @@ def verify_shift_confirm_token(token: str) -> tuple[int, int] | None:
 
 
 def shift_confirm_url(token: str) -> str:
-    from events.event_confirmations import public_page_base
-
-    return f"{public_page_base().rstrip('/')}/api/public/confirm-shift/{token}"
+    """This server draws the page. The client site answers every address with its
+    own app, which asks an ambassador to sign in."""
+    base = str(settings.PUBLIC_API_BASE_URL).rstrip("/")
+    return f"{base}/api/public/confirm-shift/{token}"
 
 
 def _resolve_release_url_for_ae(ae) -> str:

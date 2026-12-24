@@ -327,6 +327,17 @@ class TestReceiptReadingDb(AmbassadorsGraphQLTestCase):
         after = self._run([RECEIPT_ANSWER] * 5)
         assert after["read"] == 5 and after["stopped"] == ""
 
+    def test_the_report_says_when_nothing_was_answered(self):
+        for n in range(2):
+            self._file(f"r{n}.jpg", self.receipts)
+        # Too few to stop the run, but the model answered none of them.
+        assert self._run(["outage"] * 2)["stopped"] == "ai_unavailable"
+        assert self._run([RECEIPT_ANSWER, "outage"])["stopped"] == ""
+        with patch(
+            "recaps.receipt_reader.read_receipt_image", side_effect=AiUnavailable("no key")
+        ):
+            assert self._run([])["stopped"] == "ai_unavailable"
+
     def test_receipts_that_get_no_answer_in_time_let_the_others_go_first(self):
         self._file("old.jpg", self.receipts)
         slow = [self._file(f"slow{n}.jpg", self.receipts).id for n in range(3)]

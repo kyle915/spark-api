@@ -23,6 +23,11 @@ Use ``--force`` to send anyway (handy with ``--tenant`` for a test run).
 
 Resilience. Each tenant is wrapped in its own ``try / except`` +
 ``logger.exception`` so one tenant's failure never aborts the run for others.
+The run then fails with the list, so it can be started again.
+
+Once. A tenant gets one digest a week (Monday to Sunday, where we work),
+however often the command runs (``utils/send_once.py``). ``--only-email`` is a
+person asking for one copy: it always sends, and is not counted.
 
 Flags:
     --dry-run        Build the digest + log recipients, but send NOTHING.
@@ -50,8 +55,8 @@ from the default branch (``main``), but the endpoint deploys from ``develop``.
 
 from __future__ import annotations
 
-import datetime
 import logging
+from zoneinfo import ZoneInfo
 
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
@@ -59,11 +64,22 @@ from django.utils.dateparse import parse_datetime
 
 from recaps.envelopes import ClientWeeklyDigestMailer
 from recaps.weekly_digest import build_weekly_digest, client_digest_recipients
+from events.live_board import OPS_TZ
 from events.torch_portal import is_torch_tenant
 from events.torch_retail_routing import torch_weekly_digest_emails
 from tenants.models import Tenant
+from utils.send_once import (
+    ALREADY_SENT,
+    NOBODY,
+    NotAccepted,
+    already_sent,
+    ops_week,
+    send_once,
+)
 
 logger = logging.getLogger(__name__)
+
+SENT_KIND = "client_weekly_digest"
 
 
 class Command(BaseCommand):
@@ -98,7 +114,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--as-of",
             default="",
-            help="ISO datetime to build the digest as of (default: now).",
+            help="ISO date or datetime to build the digest as of (default: now). "
+            "Pacific time unless it says otherwise.",
         )
 
     def handle(self, *args, **opts):
@@ -114,8 +131,10 @@ class Command(BaseCommand):
             if as_of is None:
                 raise CommandError(f"--as-of is not an ISO datetime: {opts['as_of']}")
             if timezone.is_naive(as_of):
-                as_of = timezone.make_aware(as_of, datetime.timezone.utc)
+                # Midnight UTC on a Monday is still Sunday here: last week.
+                as_of = timezone.make_aware(as_of, ZoneInfo(OPS_TZ))
             now = as_of
+        sent_key = ops_week(now).isoformat()
 
         # Candidate tenants: opted-in + active only. --tenant narrows to one id
         # WITHOUT bypassing the opt-in gate, so testing still can't email a
@@ -138,7 +157,8 @@ class Command(BaseCommand):
         sent = 0
         skipped_no_recipients = 0
         skipped_quiet = 0
-        failed = 0
+        skipped_already_sent = 0
+        failed: list[int] = []
 
         for tenant in tenants.iterator():
             enabled += 1
@@ -162,6 +182,17 @@ class Command(BaseCommand):
                     skipped_no_recipients += 1
                     self.stdout.write(
                         f"  - {tenant.name} (id={tenant.id}): SKIP — no recipients."
+                    )
+                    continue
+
+                if (
+                    not dry_run
+                    and not only_email
+                    and already_sent(SENT_KIND, sent_key, tenant_id=tenant.id)
+                ):
+                    skipped_already_sent += 1
+                    self.stdout.write(
+                        f"  - {tenant.name} (id={tenant.id}): SKIP — already sent this week."
                     )
                     continue
 
@@ -189,7 +220,19 @@ class Command(BaseCommand):
                     tenant_name=tenant.name or "",
                     digest=digest,
                 )
-                mailer.send()
+                if only_email:
+                    if mailer.send_now() is False:
+                        raise NotAccepted("the mail service did not accept the email")
+                else:
+                    outcome = send_once(
+                        SENT_KIND, sent_key, mailer.send_now, tenant_id=tenant.id
+                    )
+                    if outcome == ALREADY_SENT:
+                        skipped_already_sent += 1
+                        continue
+                    if outcome == NOBODY:
+                        skipped_no_recipients += 1
+                        continue
                 sent += 1
                 self.stdout.write(
                     f"  - {tenant.name} (id={tenant.id}): sent to "
@@ -198,7 +241,7 @@ class Command(BaseCommand):
             except Exception:
                 # One tenant's failure (data / mail / anything) must not abort
                 # the whole run — log it and move on.
-                failed += 1
+                failed.append(tenant.id)
                 logger.exception(
                     "Weekly digest: unexpected failure for tenant=%s (%s).",
                     tenant.id,
@@ -213,6 +256,13 @@ class Command(BaseCommand):
             self.style.SUCCESS(
                 f"Done. enabled={enabled} sent={sent} "
                 f"skipped_no_recipients={skipped_no_recipients} "
-                f"skipped_quiet={skipped_quiet} failed={failed}."
+                f"skipped_quiet={skipped_quiet} "
+                f"skipped_already_sent={skipped_already_sent} failed={len(failed)}."
             )
         )
+        if failed:
+            raise CommandError(
+                f"{len(failed)} weekly digest(s) failed "
+                f"(tenant ids {', '.join(map(str, failed))}). Each error is in the "
+                "log. Start the job again to send only the ones that did not go out."
+            )

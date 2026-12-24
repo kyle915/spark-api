@@ -30,7 +30,7 @@ class SendWeeklyBuyerDigestView(View):
     """POST `/internal/cron/send-weekly-buyer-digest`."""
 
     def _run_sync(self, request: HttpRequest) -> HttpResponse:
-        from digest.cron_views import cron_advisory_lock
+        from digest.cron_views import cron_advisory_lock, locked_answer
 
         def _bool(name: str, default: bool = False) -> bool:
             raw = (request.GET.get(name) or request.POST.get(name) or "").lower()
@@ -77,9 +77,11 @@ class SendWeeklyBuyerDigestView(View):
             cmd_args.extend(["--period-end", period_end])
 
         out = io.StringIO()
-        with cron_advisory_lock("send-weekly-buyer-digest") as acquired:
+        with cron_advisory_lock(
+            "send-weekly-buyer-digest", needed=not (dry_run or tenant)
+        ) as acquired:
             if not acquired:
-                return JsonResponse({"ok": True, "skipped": "locked"})
+                return locked_answer()
             try:
                 call_command("send_weekly_buyer_digest", *cmd_args, stdout=out)
             except Exception as exc:  # noqa: BLE001
@@ -107,13 +109,15 @@ class SendWeeklyBuyerDigestView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "send-weekly-buyer-digest"})
@@ -243,13 +247,15 @@ class SendSavedViewDigestsView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "send-saved-view-digests"})
@@ -306,13 +312,15 @@ class SendMonthlyExecutiveSnapshotsView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "send-monthly-executive-snapshots"})

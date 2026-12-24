@@ -371,7 +371,8 @@ def test_nobody_is_chased_for_never_having_signed_in(settings):
 @pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("code", ["OPEN-1", ""], ids=["event link", "no event link"])
 def test_an_open_shift_message_needs_no_sign_in(code, on, settings):
-    """The jobs page is the one link in it that asked for a sign-in."""
+    """No page takes a shift: the jobs page asked for a sign-in, and the event
+    link only clocks people in. So the message says to text us."""
     settings.AMBASSADOR_SIGN_IN_ENABLED = on
     make = AmbassadorsGraphQLTestCase()
     ambassador = make.create_ambassador(person())
@@ -398,11 +399,8 @@ def test_an_open_shift_message_needs_no_sign_in(code, on, settings):
     text, email = sms.call_args.kwargs["body"], mail.call_args.kwargs["body"]
     for body in (text, email):
         assert "Corner Store" in body
-        assert ("/checkin/OPEN-1" in body) is bool(code)
-        assert ("/jobs" in body) is (on and not code)
-        assert ("Text 775-406-0435 if you want it." in body) is (not on and not code)
-        assert ("Tap to grab it" in body) is bool(on or code)
-    assert ("Open shift link:" in email) is bool(on or code)
+        assert "Text 775-406-0435 if you want it." in body
+        assert "http" not in body and "Tap" not in body
 
 
 def _document(days, title="Food Handler Card"):
@@ -413,7 +411,9 @@ def _document(days, title="Food Handler Card"):
     )
 
 
-def test_document_reminders_say_how_to_send_it(settings):
+@pytest.mark.parametrize("on", [False, True])
+def test_document_reminders_say_how_to_send_it(on, settings):
+    settings.AMBASSADOR_SIGN_IN_ENABLED = on
     compose = reminders.Command._compose
     today = timezone.localdate()
     one = compose([_document(3)], today)[1]
@@ -426,16 +426,10 @@ def test_document_reminders_say_how_to_send_it(settings):
         "2 of your compliance documents expire soon. Renew them, then text "
         "775-406-0435 and we'll tell you how to send them."
     )
-    settings.AMBASSADOR_SIGN_IN_ENABLED = True
-    assert compose([_document(3)], today)[1].endswith(
-        "Renew and re-upload to keep your shift eligibility active."
-    )
-    assert compose([_document(3), _document(4)], today)[1].endswith(
-        "Review and renew them in Spark."
-    )
 
 
-def test_a_document_reminder_email_does_not_ask_for_an_upload_in_spark(settings):
+@pytest.mark.parametrize("on", [False, True])
+def test_a_document_reminder_email_does_not_ask_for_an_upload_in_spark(on, settings):
     from documents.models import AmbassadorDocument
 
     user = person(first_name="Pat")
@@ -446,20 +440,14 @@ def test_a_document_reminder_email_does_not_ask_for_an_upload_in_spark(settings)
         doc_type="food_handler",
         expires_on=timezone.localdate() + datetime.timedelta(days=3),
     )
-
-    def bodies():
-        with patch.object(reminders, "_send_expiry_email", return_value=True) as email:
-            call_command(
-                "send_document_expiry_reminders", "--readiness-hours=0", stdout=io.StringIO()
-            )
-        return [call.args[2] for call in email.call_args_list]
-
-    (off,) = bodies()
-    assert "775-406-0435" in off
-    assert not ASKS_TO_SIGN_IN.search(off)
-    settings.AMBASSADOR_SIGN_IN_ENABLED = True
-    (on,) = bodies()
-    assert "Please upload your renewed credential in Spark" in on
+    settings.AMBASSADOR_SIGN_IN_ENABLED = on
+    with patch.object(reminders, "_send_expiry_email", return_value=True) as email:
+        call_command(
+            "send_document_expiry_reminders", "--readiness-hours=0", stdout=io.StringIO()
+        )
+    (body,) = [call.args[2] for call in email.call_args_list]
+    assert "775-406-0435" in body
+    assert not ASKS_TO_SIGN_IN.search(body)
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -495,9 +483,9 @@ def test_readiness_reminders_point_at_a_page_that_needs_no_sign_in(missing, on, 
         result = _nudge(ambassador, tenant)
     assert result["sentCount"] == 1, result
     for text in (email.call_args.args[2], sms.call_args.args[1]):
-        assert ("/onboarding" in text) is (on and missing == "paperwork")
+        assert "/onboarding" not in text
         assert ("Text 775-406-0435 and we'll help you finish." in text) is (
-            not on and missing == "paperwork"
+            missing == "paperwork"
         )
         if missing == "training":
             assert "/training/TR-1" in text

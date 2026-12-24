@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import re
 from datetime import date, timedelta
 from typing import Any
 
+from django.db import close_old_connections
 from django.utils import timezone
 
 from events.retailer_aliases import accepted_alias_map
@@ -27,6 +29,10 @@ from pilot.pos import system_workspace_access
 from pilot.report_mail import over_daily_limit
 from tenants.models import Tenant, parse_recipient_emails
 from utils.csv_safety import safe_csv_row
+from utils.mailer import may_have_gone_out
+from utils.send_once import ALREADY_SENT, SENT, NotAccepted, send_once
+
+logger = logging.getLogger(__name__)
 
 SURFACE_RETAILER_POS = SavedReportView.SURFACE_RETAILER_POS
 SURFACE_SKU_SCORECARD = "sku_scorecard"
@@ -500,8 +506,13 @@ def send_saved_report_view_digest(
     dry_run: bool = False,
     force: bool = False,
     override_email: str = "",
+    once_key: str = "",
 ) -> dict[str, Any]:
-    """Execute a saved view's filter slice and send its formatted digest email."""
+    """Execute a saved view's filter slice and send its formatted digest email.
+
+    ``once_key`` is what the schedule passes: one email for that key, however
+    often its job is started. A person who presses Send always gets it.
+    """
     from pilot.envelopes import SavedViewDigestMailer
 
     tenant = view.tenant
@@ -771,12 +782,44 @@ def send_saved_report_view_digest(
         csv_text=csv_text,
         csv_filename=filename,
     )
-    sent = mailer.send_now()
+    note = ""
+    try:
+        if once_key:
+            result = send_once(
+                "saved_view_digest",
+                f"{view.pk}:{once_key}",
+                mailer.send_now,
+                tenant_id=tenant.pk,
+                again=force,
+            )
+            if result == ALREADY_SENT:
+                # A run that was cut off sent it and could not note it here.
+                # Without the date a monthly report would go again next week.
+                view.last_sent_at = timezone.now()
+                view.last_send_status = "sent"
+                view.save(update_fields=["last_sent_at", "last_send_status", "updated_at"])
+                return {
+                    "status": "skipped_already_sent",
+                    "recipients": recipients,
+                    "row_count": row_count,
+                    "period_label": period_label,
+                }
+            sent = result == SENT
+        else:
+            sent = mailer.send_now()
+    except NotAccepted:
+        sent = False
+    except Exception as exc:
+        # A person who pressed Send reads the error instead.
+        if not once_key or not may_have_gone_out(exc):
+            raise
+        logger.exception("Saved view digest may have gone out, view=%s", view.pk)
+        sent, note = True, "The mail service did not answer, so it may not have arrived."
     now = timezone.now()
     if sent is True:
         view.last_sent_at = now
         view.last_send_status = "sent"
-        view.last_send_error = ""
+        view.last_send_error = note
         view.save(
             update_fields=[
                 "last_sent_at",
@@ -811,7 +854,11 @@ def send_due_saved_view_digests(
     view_uuid: str = "",
     today: date | None = None,
 ) -> dict[str, Any]:
-    """Run scheduled saved-view digests due on ``today`` across active tenants."""
+    """Run scheduled saved-view digests due on ``today`` across active tenants.
+
+    One that fails is marked failed and the rest still go out. The next run of
+    the day tries it again.
+    """
     qs = SavedReportView.objects.select_related("tenant").filter(
         schedule_enabled=True,
         tenant__in=Tenant.active(),
@@ -823,11 +870,25 @@ def send_due_saved_view_digests(
 
     ref = today or timezone.localdate()
     summary = {"checked": 0, "sent": 0, "skipped": 0, "failed": 0, "details": []}
-    for view in qs.iterator():
+    for view in list(qs):
         if not force and not is_saved_view_due_today(view, today=ref):
             continue
         summary["checked"] += 1
-        res = send_saved_report_view_digest(view, dry_run=dry_run, force=force)
+        try:
+            res = send_saved_report_view_digest(
+                view, dry_run=dry_run, force=force, once_key=ref.isoformat()
+            )
+        except Exception:  # noqa: BLE001 - the other reports still go out
+            logger.exception("Saved view digest failed, view=%s", view.pk)
+            close_old_connections()
+            res = {"status": "failed"}
+            if not dry_run:
+                # The brand reads this one, so it does not quote the error.
+                view.last_send_status = "failed"
+                view.last_send_error = "The report could not be built or sent."
+                view.save(
+                    update_fields=["last_send_status", "last_send_error", "updated_at"]
+                )
         st = res.get("status", "failed")
         if st in {"sent", "dry_run"}:
             summary["sent"] += 1

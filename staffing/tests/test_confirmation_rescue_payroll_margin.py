@@ -338,7 +338,8 @@ def test_confirm_shift_token_and_public_view_get_post_idempotent_and_release():
     assert verify_shift_confirm_token(tok) == (77, 19)
     assert verify_shift_confirm_token("bad-token") is None
     url = shift_confirm_url(tok)
-    assert url.startswith("https://client.igniteproductions.co/api/public/confirm-shift/")
+    # The client site would answer with its sign-in page.
+    assert url == f"https://api.igniteproductions.co/api/public/confirm-shift/{tok}"
 
     ev = SimpleNamespace(
         id=5,
@@ -513,7 +514,7 @@ def test_send_shift_confirmations_reaches_web_sms_and_email_bas_without_push_dev
     def _capture_filter(**kwargs):
         stamped_filter_calls.append(kwargs)
         upd = MagicMock()
-        upd.update.return_value = len(kwargs.get("id__in") or [])
+        upd.update.return_value = 1
         return upd
 
     ae_mgr.filter.side_effect = _capture_filter
@@ -535,6 +536,7 @@ def test_send_shift_confirmations_reaches_web_sms_and_email_bas_without_push_dev
     with (
         patch("ambassadors.models.AmbassadorEvent.objects", ae_mgr),
         patch("ambassadors.models.PushDevice.objects", _fake_qs([])),
+        patch("ambassadors.models.Attendance.objects", _fake_qs([])),
         patch("jobboard.models.JobBoardBooking.objects", _fake_qs([])),
         patch("events.models.EventConfirmation.objects", _fake_qs([])),
         patch("ambassadors.shift_sms.sms_configured", return_value=True),
@@ -562,7 +564,8 @@ def test_send_shift_confirmations_reaches_web_sms_and_email_bas_without_push_dev
     assert sent_emails[0]["to"] == "jordan@realdomain.io"
     assert "/api/public/confirm-shift/" in sent_emails[0]["confirm_url"]
     assert "action=release" in sent_emails[0]["release_url"]
-    assert stamped_filter_calls == [{"id__in": [1001]}]
+    # Stamped before the text and the email, and left stamped.
+    assert [call["pk"] for call in stamped_filter_calls] == [1001]
 
 
 def test_evaluate_noshow_cascades_requires_confirmation_requested_at_guard():

@@ -1,4 +1,4 @@
-"""prebuild_feedback_themes must stop before Cloud Run's 300 s request limit.
+"""prebuild_feedback_themes must stop before Google gives up on the request.
 
 The deadline used to be checked as "already past it?" before each range, but
 one range can make three model calls, so a range started a few seconds before
@@ -11,6 +11,7 @@ import pytest
 from django.core.management import call_command
 
 from recaps.management.commands import prebuild_feedback_themes as cmd
+from scripts.sync_cloud_scheduler import GOOGLE_JOBS
 
 CMD = "recaps.management.commands.prebuild_feedback_themes"
 
@@ -67,7 +68,8 @@ def test_quick_ranges_all_run():
     assert "time limit reached" not in log
 
 
-def test_default_budget_fits_inside_cloud_runs_limit():
+def test_default_budget_fits_inside_the_request():
     parser = cmd.Command().create_parser("manage.py", "prebuild_feedback_themes")
     default = parser.parse_args([]).max_seconds
-    assert default <= 150
+    # A last range may start with the headroom left and take three slow calls.
+    assert default + 180 <= GOOGLE_JOBS["prebuild-feedback-themes"].attempt_deadline_s

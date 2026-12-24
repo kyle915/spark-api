@@ -390,7 +390,7 @@ def test_format_exceptions_block_and_workflow_yaml_and_optional_scheduler():
     assert "default: \"true\"" in wf_text
 
     # Optional Cloud Scheduler jobs stay dry-run-safe and do not alter SCHEDULED_JOBS count
-    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 54
+    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 48
     opt_by_id = {j.job_id: j for j in sync_cloud_scheduler.OPTIONAL_SCHEDULED_JOBS}
     assert "tag-recap-photos-batch-submit" in opt_by_id
     assert "tag-recap-photos-batch-collect" in opt_by_id

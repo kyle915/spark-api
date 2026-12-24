@@ -8,15 +8,20 @@ with no recap filed: one 30 minutes later, one the next morning.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from io import StringIO
+from typing import Any
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from django.core.management import call_command
 from django.test import Client, override_settings
 from django.utils import timezone
 
 from ambassadors.models import AmbassadorEvent, Attendance, ShiftSms, Source
 from ambassadors.shift_sms import normalize_us_phone, send_shift_sms
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from digest.cron_views import messages_sent
 from events.models import TimeZone
 
 CRON_URL = "/internal/cron/shift-sms"
@@ -125,7 +130,13 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
         kwargs.setdefault("now", self.now)
         kwargs.setdefault("send", self._send)
         kwargs.setdefault("opted_out", lambda to: False)
-        return send_shift_sms(**kwargs)
+        kwargs.setdefault("has_text", lambda *args: False)
+        before = set(ShiftSms.objects.values_list("id", flat=True))
+        try:
+            return send_shift_sms(**kwargs)
+        finally:
+            # The database stamps the real time; these runs have their own clock.
+            ShiftSms.objects.exclude(id__in=before).update(created_at=kwargs["now"])
 
     # --- pre-shift -------------------------------------------------------
 
@@ -149,6 +160,11 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
         again = self._run()
         assert again["sent"] == 0 and again["already_sent"] == 1
         assert len(self.sent) == 1
+
+        out = StringIO()
+        with patch("ambassadors.shift_sms.send_shift_sms", return_value=result):
+            call_command("send_shift_sms", stdout=out)
+        assert messages_sent("shift-sms", {"log": out.getvalue()}) == 1
 
     @override_settings(**LIVE)
     def test_pre_shift_skips_unapproved_too_far_out_and_already_clocked_in(self):
@@ -429,6 +445,68 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
         # And never again.
         assert self._run(now=self.now + timedelta(hours=20))["sent"] == 0
 
+    # --- quiet hours ------------------------------------------------------
+
+    def _kinds_after(self, finished, *hours_later):
+        """The shift ended at ``finished``; run at each time; what was sent."""
+        event = self._event(start=finished - timedelta(hours=4), end=finished)
+        self._punch(event, "clock_in", finished - timedelta(hours=4))
+        self._punch(event, "clock_out", finished)
+        kinds = []
+        for hours in hours_later:
+            before = set(ShiftSms.objects.values_list("id", flat=True))
+            self._run(now=finished + timedelta(hours=hours))
+            kinds.append([r.kind for r in ShiftSms.objects.exclude(id__in=before)])
+        return kinds
+
+    @override_settings(**LIVE)
+    def test_a_late_shift_is_texted_that_night_while_quiet_hours_are_off(self):
+        # 11 PM: at 11:45 PM, 8:30, 9:30 and 11:30 the next morning.
+        late = datetime(2026, 11, 10, 23, 0, tzinfo=CHICAGO)
+        assert self._kinds_after(late, 0.75, 9.5, 10.5, 12.5) == [
+            ["recap_due"], [], [], ["recap_morning"],
+        ]
+
+    @override_settings(**LIVE, TEXT_QUIET_HOURS_ENABLED=True)
+    def test_quiet_hours_leave_a_late_shift_to_the_morning_text(self):
+        late = datetime(2026, 11, 10, 23, 0, tzinfo=CHICAGO)
+        assert self._kinds_after(late, 0.75, 9.5, 10.5, 12.5) == [
+            [], [], ["recap_morning"], [],
+        ]
+
+    @override_settings(**LIVE, TEXT_QUIET_HOURS_ENABLED=True)
+    def test_quiet_hours_do_not_touch_a_shift_that_ends_in_the_day(self):
+        assert self._kinds_after(self.now, 0.75, 14, 18.5) == [
+            ["recap_due"], [], ["recap_morning"],
+        ]
+
+    @override_settings(**LIVE, TEXT_QUIET_HOURS_ENABLED=True)
+    def test_a_shift_that_ends_after_midnight_is_texted_from_8_that_morning(self):
+        after_midnight = datetime(2026, 11, 11, 1, 0, tzinfo=CHICAGO)
+        assert self._kinds_after(after_midnight, 0.75, 6.75, 7.5) == [
+            [], [], ["recap_due"],
+        ]
+
+    @override_settings(**LIVE, TEXT_QUIET_HOURS_ENABLED=True)
+    @pytest.mark.parametrize("state, texts", [("NY", 0), ("CA", 1), (None, 1)])
+    def test_a_walk_in_goes_by_the_clock_of_its_state(self, state, texts):
+        """A walk-in has a state and no time zone. 8:30 PM in Chicago is
+        9:30 PM in New York and 6:30 PM in Los Angeles."""
+        from events.models import State
+
+        event = self._event(start=None, end=None)
+        type(event).objects.filter(id=event.id).update(
+            timezone=None,
+            state=state
+            and State.objects.create(
+                name=state, code=state, created_by=self.get_system_user()
+            ),
+        )
+        evening = datetime(2026, 11, 10, 20, 30, tzinfo=CHICAGO)
+        self._punch(event, "clock_in", evening - timedelta(hours=5))
+        self._punch(event, "clock_out", evening - timedelta(hours=1))
+        assert self._run(now=evening)["sent"] == texts
+
     # --- dismissed -------------------------------------------------------
 
     @override_settings(**LIVE)
@@ -587,6 +665,142 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
         assert len(calls) == 3
         row = ShiftSms.objects.get()
         assert (row.status, row.attempts) == ("failed", 3)
+
+    @override_settings(**LIVE)
+    def test_an_hour_without_quo_does_not_use_up_the_tries_at_once(self):
+        """Tried at 0, 10 and 40 minutes, not at 0, 10 and 20."""
+        from ambassadors.shift_sms import QuoSendError
+
+        self._book(
+            self._event(
+                start=self.now + timedelta(minutes=110), end=self.now + timedelta(hours=4)
+            )
+        )
+
+        def busy(**kwargs):
+            raise QuoSendError("Quo returned 429: slow down", status=429)
+
+        failed = [
+            self._run(send=busy, now=self.now + timedelta(minutes=minutes))["failed"]
+            for minutes in (0, 10, 20, 30)
+        ]
+        assert failed == [1, 1, 0, 0]
+        assert self._run(now=self.now + timedelta(minutes=40))["sent"] == 1
+
+    @override_settings(**LIVE)
+    def test_a_text_that_arrived_despite_a_server_error_is_not_sent_again(self):
+        from ambassadors.shift_sms import QuoSendError
+
+        self._book(
+            self._event(
+                start=self.now + timedelta(minutes=90), end=self.now + timedelta(hours=4)
+            )
+        )
+
+        def broken(**kwargs):
+            raise QuoSendError("Quo returned 502: bad gateway", status=502)
+
+        self._run(send=broken)
+        row = ShiftSms.objects.get()
+        asked = []
+
+        def unreadable(*args):
+            raise OSError("quo down")
+
+        ten, twenty = (self.now + timedelta(minutes=m) for m in (10, 20))
+        assert self._run(now=ten, has_text=unreadable)["held_opt_out_unknown"] == 1
+        again = self._run(now=twenty, has_text=lambda *args: asked.append(args) or True)
+        assert again["sent"] == 0 and self.sent == []
+        assert asked == [("+16064489015", row.body, self.now)]
+        row.refresh_from_db()
+        assert (row.status, row.attempts) == ("sent", 1)
+        assert self._run(now=self.now + timedelta(minutes=50))["already_sent"] == 1
+
+    def test_an_earlier_text_is_found_by_its_words_and_time(self):
+        from ambassadors.shift_sms import quo_has_text
+
+        def answer(**changed):
+            message = {
+                "direction": "outgoing",
+                "text": "Shift at 4",
+                "createdAt": "2026-11-10T21:00:05.000Z",
+                **changed,
+            }
+            return {"data": [{"direction": "incoming", "text": "ok"}, message]}
+
+        cases: list[tuple[dict[str, Any], bool]] = [
+            ({}, True),
+            ({"text": "Shift at 5"}, False),
+            ({"direction": "incoming"}, False),
+            ({"createdAt": "2026-11-03T21:00:05.000Z"}, False),  # last week's
+            ({"createdAt": None}, False),
+        ]
+        for changed, found in cases:
+            with (
+                patch("ambassadors.shift_sms._from_number_id", return_value="PN1"),
+                patch("ambassadors.shift_sms._quo_get", return_value=answer(**changed)),
+            ):
+                assert quo_has_text("+16064489015", "Shift at 4", self.now) is found, changed
+
+    @override_settings(**LIVE)
+    def test_staff_hear_when_a_text_is_given_up_on(self, caplog):
+        from ambassadors.shift_sms import QuoSendError
+
+        self._book(
+            self._event(
+                start=self.now + timedelta(minutes=90), end=self.now + timedelta(hours=4)
+            )
+        )
+
+        def told():
+            found = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+            caplog.clear()
+            return found
+
+        def refuse(status, text=""):
+            def send(**kwargs):
+                raise QuoSendError(f"Quo returned {status}: {text}", status=status)
+
+            return send
+
+        self._run(send=refuse(429))
+        assert told() == []  # it will be tried again
+        self._run(send=refuse(402), now=self.now + timedelta(minutes=10))
+        assert told() == ["1 shift text(s) could not be sent and will not be tried again."]
+        ShiftSms.objects.all().delete()
+        self._run(send=refuse(400, "User Opted Out"))
+        assert told() == []  # they asked for no texts
+
+    @override_settings(**LIVE)
+    def test_a_shift_that_moves_later_gets_a_new_reminder(self):
+        event = self._event(
+            start=self.now + timedelta(minutes=90), end=self.now + timedelta(hours=5)
+        )
+        self._book(event)
+        assert self._run()["sent"] == 1
+        type(event).objects.filter(id=event.id).update(
+            start_time=self.now + timedelta(hours=4)
+        )
+        assert self._run(now=self.now + timedelta(minutes=30))["sent"] == 0
+        due = self.now + timedelta(hours=2, minutes=5)
+        assert self._run(now=due)["sent"] == 1
+        assert self._run(now=due + timedelta(minutes=10))["already_sent"] == 1
+        assert "starts at 4:30 PM" in self.sent[0]["body"]
+        assert "starts at 7 PM" in self.sent[1]["body"]
+        row = ShiftSms.objects.get()
+        assert (row.status, row.attempts) == ("sent", 1)
+
+    def test_a_server_error_does_not_say_whether_the_text_was_taken(self):
+        import urllib.error
+
+        from ambassadors.shift_sms import QuoSendError, text_may_have_gone_out
+
+        for status in (500, 502, 504):
+            assert text_may_have_gone_out(QuoSendError("x", status=status))
+        for status in (400, 402, 404, 429, None):
+            assert not text_may_have_gone_out(QuoSendError("x", status=status))
+        assert text_may_have_gone_out(TimeoutError())
+        assert not text_may_have_gone_out(urllib.error.URLError("connection refused"))
 
     @override_settings(**LIVE)
     def test_a_4xx_is_final_but_a_429_is_retried(self):

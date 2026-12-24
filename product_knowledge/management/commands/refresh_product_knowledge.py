@@ -38,6 +38,7 @@ class Command(BaseCommand):
         if opts["list"]:
             self.stdout.write(json.dumps({"tenants": ids}))
             return
+        crashed = []
         for tid in ids:
             tenant = Tenant.objects.filter(pk=tid).first()
             if tenant is None:
@@ -55,3 +56,7 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"[{tid}] {tenant.name}: {json.dumps(stats, default=str)}"
             )
+            if any(scope.get("crashed") for scope in stats.values()):
+                crashed.append(str(tid))
+        if crashed:
+            raise CommandError(f"The refresh broke for tenant(s) {', '.join(crashed)}.")

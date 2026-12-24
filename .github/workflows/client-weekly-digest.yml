@@ -52,7 +52,7 @@ on:
         required: false
         default: ""
       as_of:
-        description: "ISO datetime the digest window ends at, e.g. a past Monday's run time (optional)"
+        description: "Date or time the digest window ends at, e.g. a past Monday as YYYY-MM-DD, Pacific time (optional)"
         required: false
         default: ""
 

@@ -4,8 +4,8 @@ Secret-gated with ``X-Cron-Secret`` (same check as digest/cron_views.py).
 
 Query params:
   - window_hours (default 24)
-  - notify: "true" to email the Ignite team when something is flagged.
-    Default OFF, and always off when dry_run=true.
+  - notify: "true" to email the Ignite team when something is flagged, once
+    a day per account. Default OFF, and always off when dry_run=true.
   - dry_run: "true" → compute + return the report only (no email, no pruning).
 
 Rate-limit counters older than 48h are pruned on non-dry runs (they're
@@ -21,7 +21,12 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from digest.cron_views import _check_secret, _concise_exc
+from digest.cron_views import (
+    _check_secret,
+    _concise_exc,
+    cron_advisory_lock,
+    locked_answer,
+)
 
 from . import detection
 
@@ -48,9 +53,12 @@ class AbuseUsageWatchView(View):
         except ValueError:
             window_hours = 24
         try:
-            findings = detection.detect(window_hours=window_hours)
-            emailed = detection.send_report(findings, window_hours) if notify else 0
-            pruned = 0 if dry_run else detection.prune_counters()
+            with cron_advisory_lock("abuse-usage-watch", needed=not dry_run) as acquired:
+                if not acquired:
+                    return locked_answer()
+                findings = detection.detect(window_hours=window_hours)
+                emailed = detection.send_report(findings, window_hours) if notify else 0
+                pruned = 0 if dry_run else detection.prune_counters()
         except Exception as exc:  # noqa: BLE001
             logger.exception("abuse usage watch failed")
             return JsonResponse({"ok": False, "error": _concise_exc(exc)}, status=500)

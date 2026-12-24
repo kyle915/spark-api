@@ -4,7 +4,7 @@ name: Daily document-expiry reminders
 # day. Pushes each BA a reminder for compliance docs expiring within 14 days
 # (see documents/management/commands/send_document_expiry_reminders.py).
 # Secret-gated via X-Cron-Secret (shared INTERNAL_CRON_SECRET) — same setup
-# as the daily-new-gig-digest workflow.
+# as the weekly-mileage-report workflow.
 #
 # Schedule: 17:00 UTC = 10:00 PT (DST) / 09:00 PST — late morning.
 

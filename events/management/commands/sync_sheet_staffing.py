@@ -34,5 +34,8 @@ class Command(BaseCommand):
         )
         # Said last, so every other tab is already done. The caller retries on
         # an error, and a repeated run changes nothing that is already right.
-        if result["not_stored"]:
-            raise CommandError(f"{result['not_stored']} tabs could not be stored")
+        if result["failed"] or result["not_stored"]:
+            raise CommandError(
+                f"{result['failed']} tabs could not be read, "
+                f"{result['not_stored']} tabs could not be stored"
+            )

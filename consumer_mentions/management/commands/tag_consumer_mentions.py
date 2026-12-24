@@ -72,7 +72,8 @@ class Command(BaseCommand):
             )
             tenant_ids = sorted(i for i in ids if i)
 
-        calls = tagged = chars = worked = 0
+        calls = tagged = chars = 0
+        model_down = False
         failed: list[int] = []
         self.stdout.write(f"{'DRY RUN: ' if dry_run else ''}{len(tenant_ids)} brands")
         for tenant_id in tenant_ids:
@@ -92,12 +93,12 @@ class Command(BaseCommand):
                 )
             except AiUnavailable as exc:
                 self.stderr.write(f"model not available: {exc}")
+                model_down = exc.kind != "cap"  # a daily limit is a pause
                 break
             except Exception as exc:  # noqa: BLE001 — one brand must not stop the run
                 self.stderr.write(f"tenant {tenant_id} failed: {exc}")
                 failed.append(tenant_id)
                 continue
-            worked += 1
             calls += result.calls
             tagged += result.tagged
             chars += result.prompt_chars
@@ -107,5 +108,7 @@ class Command(BaseCommand):
             f"consumer mentions: {'planned' if dry_run else 'made'} {calls} calls, "
             f"tagged {tagged} recaps, ~{chars // 4} input tokens"
         )
-        if failed and not worked:
-            raise CommandError(f"every brand failed ({len(failed)})")
+        if failed:
+            raise CommandError(f"{len(failed)} of {len(tenant_ids)} brands failed")
+        if model_down:
+            raise CommandError("the model was not available")

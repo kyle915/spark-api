@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 
 class Command(BaseCommand):
@@ -34,6 +34,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         from photo_library.tagging import tag_pending_photos
+        from utils.ai_telemetry import ai_failed_the_run
 
         report = tag_pending_photos(
             dry_run=not opts["apply"],
@@ -52,3 +53,5 @@ class Command(BaseCommand):
             + (f", stopped: {report['stopped']}" if report["stopped"] else "")
         )
         self.stdout.write(json.dumps(report))
+        if ai_failed_the_run(report["stopped"]):
+            raise CommandError(f"stopped early: {report['stopped']}")

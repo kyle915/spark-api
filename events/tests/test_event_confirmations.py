@@ -26,6 +26,7 @@ import pytest
 from django.core.management import call_command
 from django.utils import timezone as djtz
 
+from digest.cron_views import messages_sent
 from events.event_confirmations import (
     absolute_public_url,
     build_context,
@@ -774,6 +775,7 @@ class TestSweepCommand:
         assert "4 reminders due" in log
         # Silent truncation would read as "all clear" in the Actions log.
         assert "2 deferred" in log
+        assert messages_sent("send-event-confirmations", {"log": log}) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -805,11 +807,41 @@ class TestFailedRemindersAreRetried:
         assert row.sent_at is None
         assert "did not accept" in row.last_error
 
-    def test_the_next_sweep_retries_a_failed_stage(self):
+    def _minutes_pass(self, minutes):
+        """As if the last try was that long ago."""
+        EventConfirmationSend.objects.update(
+            updated_at=djtz.now() - timedelta(minutes=minutes)
+        )
+
+    @pytest.mark.parametrize("stage", ["t24", "t3"])
+    def test_an_email_that_may_have_gone_out_is_not_sent_again(self, stage):
+        c = self._due_at_t24()
+        unsure = TimeoutError("no answer")
+        setattr(unsure, "may_have_gone_out", True)
+        with patch(SEND_PATH, side_effect=unsure) as send:
+            assert send_confirmation_stage(c, stage).sent is True
+            self._minutes_pass(60)
+            assert send_confirmation_stage(c, stage).reason == "already-sent"
+        assert send.call_count == 1
+        assert (c.id, stage) not in [(x.id, s) for x, s in due_reminders()]
+        row = EventConfirmationSend.objects.get(confirmation=c, stage=stage)
+        assert row.sent_at is not None and "no answer" in row.last_error
+
+    def test_the_tries_are_spread_out(self):
+        """Ten minutes after the first, half an hour after the second."""
+        self._due_at_t24()
+        with patch(SEND_PATH, side_effect=RuntimeError("resend down")) as send:
+            for minutes, tries in ((0, 1), (0, 1), (5, 1), (10, 2), (10, 2), (30, 3)):
+                self._minutes_pass(minutes)
+                call_command("send_event_confirmations", stdout=StringIO())
+                assert send.call_count == tries
+
+    def test_a_later_sweep_retries_a_failed_stage(self):
         c = self._due_at_t24()
         with patch(SEND_PATH, side_effect=RuntimeError("resend down")):
             call_command("send_event_confirmations", stdout=StringIO())
-        # Failed with tries left: due again on the next run.
+        self._minutes_pass(10)
+        # Failed with tries left: due again.
         assert [(x.id, s) for x, s in due_reminders()] == [
             (c.id, EventConfirmation.STAGE_T24)
         ]
@@ -823,11 +855,19 @@ class TestFailedRemindersAreRetried:
         )
         assert row.sent_at is not None and row.attempts == 2
 
+    def test_staff_hear_when_a_refused_email_is_given_up_on(self, caplog):
+        c = self._due_at_t24()
+        with patch(SEND_PATH, return_value=False):
+            for told in (0, 0, 1):
+                send_confirmation_stage(c, EventConfirmation.STAGE_T24)
+                assert len([r for r in caplog.records if r.levelname == "ERROR"]) == told
+
     def test_a_stage_out_of_tries_is_not_offered_again(self):
         self._due_at_t24()
         with patch(SEND_PATH, side_effect=RuntimeError("resend down")) as send:
             for _ in range(EventConfirmationSend.MAX_ATTEMPTS + 2):
                 call_command("send_event_confirmations", stdout=StringIO())
+                self._minutes_pass(60)
         assert send.call_count == EventConfirmationSend.MAX_ATTEMPTS
         assert due_reminders() == []
 

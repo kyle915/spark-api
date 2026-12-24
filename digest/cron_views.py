@@ -27,6 +27,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -44,6 +46,9 @@ from digest.cron_core import (  # noqa: E402, F401
     _check_secret,
     _concise_exc,
     cron_advisory_lock,
+    job_ran,
+    locked_answer,
+    mark_checked,
 )
 
 
@@ -123,6 +128,11 @@ from digest.cron_sheet_export_views import (  # noqa: E402, F401
     SyncTenantToSheetIncrementalView,
     WeeklyMileageReportView,
 )
+
+# A job that goes brand by brand starts no other brand after this long. Cloud
+# Run ends a request after 15 minutes, and one brand can wait on the AI service.
+BRAND_LOOP_SECONDS = 600
+
 
 @method_decorator(csrf_exempt, name="dispatch")
 class GenerateWeeklyNarrationView(View):
@@ -204,6 +214,7 @@ class GenerateWeeklyClientSummariesView(View):
             period_bounds,
             week_bounds,
         )
+        from utils.ai_telemetry import is_daily_spend_cap_exceeded
 
         raw = (request.GET.get("dry_run") or request.POST.get("dry_run") or "true").lower()
         dry_run = raw not in ("0", "false", "no", "off")
@@ -255,34 +266,42 @@ class GenerateWeeklyClientSummariesView(View):
                 status=400,
             )
 
-        try:
-            if period == "week" and not week_start and lookback_weeks > 1:
-                summary = catch_up_week_drafts(
-                    lookback_weeks=lookback_weeks,
-                    tenant_id=tenant_id,
-                    apply=not dry_run,
+        with cron_advisory_lock("generate-weekly-client-summaries") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                if period == "week" and not week_start and lookback_weeks > 1:
+                    summary = catch_up_week_drafts(
+                        lookback_weeks=lookback_weeks,
+                        tenant_id=tenant_id,
+                        apply=not dry_run,
+                        deadline=time.monotonic() + BRAND_LOOP_SECONDS,
+                    )
+                else:
+                    summary = generate_week_drafts(
+                        bounds[0],
+                        bounds[1],
+                        tenant_id=tenant_id,
+                        apply=not dry_run,
+                        period=period,
+                        deadline=time.monotonic() + BRAND_LOOP_SECONDS,
+                    )
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Weekly client summaries cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc)},
+                    status=500,
                 )
-            else:
-                summary = generate_week_drafts(
-                    bounds[0],
-                    bounds[1],
-                    tenant_id=tenant_id,
-                    apply=not dry_run,
-                    period=period,
-                )
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Weekly client summaries cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc)},
-                status=500,
-            )
+        # Paused by the daily AI stop is not a failure: the next run writes them.
+        failed = bool(summary["failed"]) and not is_daily_spend_cap_exceeded()
         return JsonResponse(
             {
-                "ok": True,
+                "ok": not failed,
                 "endpoint": "generate-weekly-client-summaries",
                 "dry_run": dry_run,
                 **summary,
-            }
+            },
+            status=500 if failed else 200,
         )
 
 
@@ -318,21 +337,29 @@ class GenerateBrandInsightsView(View):
                     {"ok": False, "error": "tenant_id must be an integer"},
                     status=400,
                 )
-        try:
-            summary = generate_all(tenant_id=tenant_id, apply=not dry_run)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("Brand insights cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc)},
-                status=500,
-            )
+        with cron_advisory_lock("generate-brand-insights") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                summary = generate_all(
+                    tenant_id=tenant_id,
+                    apply=not dry_run,
+                    deadline=time.monotonic() + BRAND_LOOP_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("Brand insights cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc)},
+                    status=500,
+                )
         return JsonResponse(
             {
-                "ok": True,
+                "ok": not summary["failed"],
                 "endpoint": "generate-brand-insights",
                 "dry_run": dry_run,
                 **summary,
-            }
+            },
+            status=500 if summary["failed"] else 200,
         )
 
 
@@ -512,7 +539,10 @@ class SendShiftConfirmationsView(View):
 
         out = io.StringIO()
         try:
-            call_command("send_shift_confirmations", *cmd_args, stdout=out)
+            with cron_advisory_lock("shift-confirmations", needed=not dry_run) as acquired:
+                if not acquired:
+                    return locked_answer()
+                call_command("send_shift_confirmations", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Shift confirmations cron failed")
             return JsonResponse(
@@ -1440,6 +1470,7 @@ class ReadRecapReceiptsView(View):
 
         from recaps.receipt_flags import check_recaps, flags_enabled
         from recaps.receipt_reader import read_pending_receipts, reconcile_stored_readings
+        from utils.ai_telemetry import ai_failed_the_run
 
         dry_run = _bool("dry_run")
         tenant_id = _int("tenant_id", None)
@@ -1531,9 +1562,12 @@ class ReadRecapReceiptsView(View):
                 **reconciled,
                 "recap_ids": len(reconciled.get("recap_ids") or []),
             }
-            return JsonResponse(
-                {"ok": True, "report": report, "reconciled": reconciled_summary, "flags": flag_report}
-            )
+            answer = {"report": report, "reconciled": reconciled_summary, "flags": flag_report}
+            if ai_failed_the_run(str(report.get("stopped") or "")):
+                return JsonResponse({"ok": False, "error": "ai-failed", **answer}, status=500)
+            if "error" in reconciled or "error" in flag_report or flag_report.get("errors"):
+                return JsonResponse({"ok": False, "error": "step-failed", **answer}, status=500)
+            return JsonResponse({"ok": True, **answer})
 
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
@@ -1574,6 +1608,7 @@ class ReadShelfPhotosView(View):
             DEFAULT_RUN_SECONDS,
             read_pending_shelf_photos,
         )
+        from utils.ai_telemetry import ai_failed_the_run
 
         with cron_advisory_lock("read-shelf-photos") as acquired:
             if not acquired:
@@ -1589,6 +1624,10 @@ class ReadShelfPhotosView(View):
                 logger.exception("Read shelf photos cron failed")
                 return JsonResponse(
                     {"ok": False, "error": "read-failed", "detail": str(exc)}, status=500
+                )
+            if ai_failed_the_run(report["stopped"]):
+                return JsonResponse(
+                    {"ok": False, "error": "ai-failed", "report": report}, status=500
                 )
             return JsonResponse({"ok": True, "report": report})
 
@@ -1638,6 +1677,10 @@ class BuildRecapDecksView(View):
                 logger.exception("Build recap decks cron failed")
                 return JsonResponse(
                     {"ok": False, "error": "build-failed", "detail": str(exc)}, status=500
+                )
+            if report["failed"]:
+                return JsonResponse(
+                    {"ok": False, "error": "build-failed", "report": report}, status=500
                 )
             return JsonResponse({"ok": True, "report": report})
 
@@ -1693,6 +1736,7 @@ class ScoreRecapPhotosView(View):
             MAX_RUN_PHOTOS,
             score_pending_photos,
         )
+        from utils.ai_telemetry import ai_failed_the_run
 
         with cron_advisory_lock("score-recap-photos") as acquired:
             if not acquired:
@@ -1713,6 +1757,10 @@ class ScoreRecapPhotosView(View):
                 logger.exception("Score recap photos cron failed")
                 return JsonResponse(
                     {"ok": False, "error": "score-failed", "detail": str(exc)}, status=500
+                )
+            if ai_failed_the_run(report["stopped"]):
+                return JsonResponse(
+                    {"ok": False, "error": "ai-failed", "report": report}, status=500
                 )
             return JsonResponse({"ok": True, "report": report})
 
@@ -2375,19 +2423,22 @@ class LinkWalkinRecapsToRequestsView(View):
             kwargs["diagnose"] = True
 
         out = io.StringIO()
-        try:
-            call_command("link_walkin_recaps_to_requests", stdout=out, **kwargs)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("link-walkin-recaps-to-requests cron failed")
-            return JsonResponse(
-                {
-                    "ok": False,
-                    "error": "command-failed",
-                    "detail": str(exc),
-                    "log": out.getvalue(),
-                },
-                status=500,
-            )
+        with cron_advisory_lock("link-walkin-recaps-to-requests") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("link_walkin_recaps_to_requests", stdout=out, **kwargs)
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("link-walkin-recaps-to-requests cron failed")
+                return JsonResponse(
+                    {
+                        "ok": False,
+                        "error": "command-failed",
+                        "detail": str(exc),
+                        "log": out.getvalue(),
+                    },
+                    status=500,
+                )
         log = out.getvalue()
         report = None
         for line in log.splitlines():
@@ -4806,7 +4857,7 @@ class RecapDataHealthView(View):
     >100%, absurd consumer/unit counts) — catches bad numbers before they
     reach a client deck. Fires the `audit_recap_data_health` command;
     read-only. Params: tenant_slug, year, all_time, max_consumers,
-    max_units, email.
+    max_units, email, force_email (send this week's digest again).
     """
 
     def _run(self, request: HttpRequest) -> HttpResponse:
@@ -4839,9 +4890,13 @@ class RecapDataHealthView(View):
         if _flag("force_email"):
             cmd_args.append("--force-email")
 
+        mails_everyone = "--email" in cmd_args and "--tenant-slug" not in cmd_args
         out = io.StringIO()
         try:
-            call_command("audit_recap_data_health", *cmd_args, stdout=out)
+            with cron_advisory_lock("recap-data-health", needed=mails_everyone) as acquired:
+                if not acquired:
+                    return locked_answer()
+                call_command("audit_recap_data_health", *cmd_args, stdout=out)
         except Exception as exc:
             logger.exception("recap-data-health cron failed")
             return JsonResponse(
@@ -5198,9 +5253,9 @@ class CheckCronHealthView(View):
     cron has gone overdue (older than its cadence) or is erroring. This is
     the proactive alarm on top of the passive System Health page: a job
     that silently stops firing surfaces within a cadence window instead of
-    weeks later. Read-only apart from the per-cron alert throttle stamp.
+    weeks later. One email a day at most, however often this is started.
 
-    Designed for a frequent-ish GHA cron (every ~6h). Note: the wrapper in
+    Google Cloud Scheduler starts it every morning. Note: the wrapper in
     digest.urls also records THIS endpoint's own heartbeat, so the watchdog
     is itself watched (add it to EXPECTED_MAX_HOURS to alert if it stops).
 
@@ -6243,15 +6298,18 @@ class ProposeRecapRetailersView(View):
             if value.isdigit():
                 args += [f"--{name}", value]
         out = io.StringIO()
-        try:
-            call_command("propose_recap_retailers", *args, stdout=out, stderr=out)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Retailer proposal cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with cron_advisory_lock("propose-recap-retailers") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                call_command("propose_recap_retailers", *args, stdout=out, stderr=out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Retailer proposal cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "dry_run": dry_run, "log": out.getvalue()})
 
     def get(self, request: HttpRequest) -> HttpResponse:
@@ -6352,13 +6410,15 @@ class PrebuildFeedbackThemesView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "prebuild-feedback-themes"})
@@ -6496,13 +6556,15 @@ class GeocodeEventsView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "geocode-events"})
@@ -6569,13 +6631,15 @@ class GeocodeAccountMapView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "geocode-account-map"})
@@ -6814,7 +6878,10 @@ class InventoryOpsAlertsCronView(View):
             cmd_args.append("--dry-run")
         out = io.StringIO()
         try:
-            call_command("send_inventory_ops_alerts", *cmd_args, stdout=out)
+            with cron_advisory_lock("inventory-ops-alerts", needed=not dry_run) as acquired:
+                if not acquired:
+                    return locked_answer()
+                call_command("send_inventory_ops_alerts", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001
             logger.exception("inventory-ops-alerts cron failed")
             return JsonResponse(
@@ -6830,48 +6897,76 @@ class InventoryOpsAlertsCronView(View):
         return JsonResponse({"ok": True, "endpoint": "inventory-ops-alerts"})
 
 
+# What each step's command prints about the messages it sent.
+_SENT_IN_LOG = {
+    "ambassador-job-reminders": re.compile(r"total_sent=(\d+)"),
+    "send-open-shift-alerts": re.compile(r"open-shift alerts: alerted (\d+)"),
+    "shift-sms": re.compile(r"shift sms: sent (\d+)"),
+    "send-event-confirmations": re.compile(r"event confirmations: sent (\d+)"),
+}
+
+
+# Google waits 540 seconds for the ten-minute job. A step this far in would run
+# past that, so it is left for the next tick, which starts within minutes.
+TICK_LAST_START_SECONDS = 480
+# Offers to a long list take the longest, and stop after 240 seconds themselves.
+TICK_LAST_START_OFFERS_SECONDS = 290
+
+
+def messages_sent(step: str, answer: dict[str, Any]) -> int:
+    """How many messages a shift-ops step says it sent. A number, never a name."""
+    if step == "noshow-cascade":
+        return int(answer.get("messages_sent") or 0)
+    pattern = _SENT_IN_LOG.get(step)
+    found = pattern.search(str(answer.get("log") or "")) if pattern else None
+    return int(found.group(1)) if found else 0
+
+
 @method_decorator(csrf_exempt, name="dispatch")
 class ShiftOpsTickView(View):
     """POST `/internal/cron/shift-ops-tick`.
 
     Consolidated 10-minute shift-operations tick that runs the lightweight,
     idempotent shift reminder / alert / clock-sync checks sequentially on a
-    single warm Cloud Run worker instead of firing 8-9 concurrent GitHub
-    Actions workflows every 10-15 minutes.
+    single warm Cloud Run worker instead of firing a GitHub Actions workflow
+    for each every 10-15 minutes. One tick works at a time.
 
     Records an individual ``digest.CronRun`` heartbeat for every sub-step so
     System Health and ``check-cron-health`` continue monitoring each job by
     its canonical name, and isolates errors per step so one failure never
-    skips subsequent reminders.
+    skips subsequent reminders. ``sent`` in the answer counts the messages of
+    each step, or null for a step that failed. ``not_started`` names the steps
+    there was no time for: they are not recorded as run, so the health check
+    tells staff when that keeps happening.
     """
 
-    async def post(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
-        if deny is not None:
-            return deny
+    def _run_sync(self, request: HttpRequest) -> HttpResponse:
+        raw_dry = (
+            request.GET.get("dry_run") or request.POST.get("dry_run") or ""
+        ).strip().lower()
+        dry_run = raw_dry in ("1", "true", "yes", "on")
+        with cron_advisory_lock("shift-ops-tick", needed=not dry_run) as acquired:
+            if not acquired:
+                return locked_answer()
+            return self._run_steps(dry_run)
 
+    def _run_steps(self, dry_run: bool) -> HttpResponse:
         import inspect
+
+        from asgiref.sync import async_to_sync
         from django.db import connections
         from django.http import QueryDict
         from digest.models import record_cron_run
         from staffing.cron import NoShowCascadeCronView
         from timeclock.cron import ClockLinksCronView
-        from utils.db import run_offthread
-
-        raw_dry = (
-            request.GET.get("dry_run") or request.POST.get("dry_run") or ""
-        ).strip().lower()
-        dry_run = raw_dry in ("1", "true", "yes", "on")
 
         steps: list[tuple[str, type[View], dict[str, str]]] = [
-            ("activation-reminders", SendActivationRemindersView, {}),
+            # Messages about a set hour come before the offers, which can be many.
             ("ambassador-job-reminders", SendAmbassadorJobRemindersView, {}),
-            ("send-open-shift-alerts", SendOpenShiftAlertsView, {}),
-            ("pre-shift-checklists", SendPreShiftChecklistsView, {}),
             ("shift-sms", SendShiftSmsView, {}),
             ("send-event-confirmations", SendEventConfirmationsView, {}),
-            ("no-show-alerts", SendNoShowAlertsView, {}),
             ("noshow-cascade", NoShowCascadeCronView, {}),
+            ("send-open-shift-alerts", SendOpenShiftAlertsView, {}),
             (
                 "clock-links",
                 ClockLinksCronView,
@@ -6879,7 +6974,7 @@ class ShiftOpsTickView(View):
             ),
         ]
 
-        def _invoke_sync_step(view_fn, sub_req: HttpRequest) -> HttpResponse:
+        def _drop_broken_connections() -> None:
             for conn in connections.all(initialized_only=True):
                 if not conn.in_atomic_block:
                     try:
@@ -6887,16 +6982,28 @@ class ShiftOpsTickView(View):
                             conn.close()
                     except Exception:  # noqa: BLE001
                         conn.close()
-            return view_fn(sub_req)
 
         results: dict[str, dict[str, Any]] = {}
+        sent: dict[str, int | None] = {}
         failed: list[str] = []
+        not_started: list[str] = []
+        began = time.monotonic()
 
         for step_name, view_cls, extra_params in steps:
+            last_start = (
+                TICK_LAST_START_OFFERS_SECONDS
+                if step_name == "send-open-shift-alerts"
+                else TICK_LAST_START_SECONDS
+            )
+            if time.monotonic() - began > last_start:
+                logger.warning("shift-ops-tick: no time left for %s", step_name)
+                not_started.append(step_name)
+                continue
             sub = HttpRequest()
             sub.method = "POST"
             sub.path = f"/internal/cron/{step_name}"
-            sub.META = dict(request.META)
+            # The caller's key or signature stays here; the step needs neither.
+            mark_checked(sub)
             q = QueryDict(mutable=True)
             if dry_run:
                 q["dry_run"] = "true"
@@ -6905,15 +7012,24 @@ class ShiftOpsTickView(View):
             sub.GET = q
             sub._body = b""  # noqa: SLF001
 
+            # The public answer keeps only plain names, so no hyphens here.
+            sent_key = step_name.replace("-", "_")
+            sent[sent_key] = None
+            ran = not dry_run
+            _drop_broken_connections()
             try:
-                view_fn = view_cls.as_view()
+                view_fn: Any = view_cls.as_view()
                 if inspect.iscoroutinefunction(view_fn) or getattr(
                     view_fn, "view_is_async", False
                 ):
-                    resp = await view_fn(sub)
+                    resp: Any = async_to_sync(view_fn)(sub)
                 else:
-                    resp = await run_offthread(_invoke_sync_step, view_fn, sub)
+                    resp = view_fn(sub)
                 status_code = int(getattr(resp, "status_code", 500) or 500)
+                if 200 <= status_code < 300:
+                    sent[sent_key] = (
+                        0 if dry_run else messages_sent(step_name, json.loads(resp.content))
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("shift-ops-tick step %s crashed", step_name)
                 status_code = 500
@@ -6925,31 +7041,39 @@ class ShiftOpsTickView(View):
                 failed.append(step_name)
             else:
                 ok = 200 <= status_code < 300
+                ran = job_ran(sub, resp)
                 results[step_name] = {"status": status_code, "ok": ok}
                 if not ok:
                     failed.append(step_name)
 
-            try:
-                await run_offthread(record_cron_run, step_name, status=status_code)
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "shift-ops-tick could not record heartbeat for %s",
-                    step_name,
-                    exc_info=True,
-                )
+            _drop_broken_connections()
+            if ran:
+                record_cron_run(step_name, status=status_code)
 
         return JsonResponse(
             {
                 "ok": len(failed) == 0,
                 "dry_run": dry_run,
+                "sent": sent,
                 "failed": failed,
+                "not_started": not_started,
                 "steps": results,
             },
             status=200 if not failed else 500,
         )
 
+    async def post(self, request: HttpRequest) -> HttpResponse:
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
+        if deny is not None:
+            return deny
+        return await run_offthread(self._run_sync, request)
+
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "shift-ops-tick"})

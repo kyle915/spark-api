@@ -31,6 +31,7 @@ from django.test import Client, override_settings
 from ambassadors.models import AmbassadorEvent, Attendance, PushDevice, Source
 from ambassadors.mutations import _auto_confirm_on_attendance
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from utils.tests.db_drop import end_this_connection
 
 
 CONFIRMATIONS_CRON_URL = "/internal/cron/shift-confirmations"
@@ -78,7 +79,7 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
             "ambassadors.push._send_push_to_user_sync", return_value=1
         ) as mock_send, patch(
             "tenants.support._resolve_ignite_recipients",
-            return_value=["ops@ignite.test"],
+            return_value=["ops@igniteproductions.co", "someone@a-client.example"],
         ):
             self.mock_send = mock_send
             yield
@@ -136,6 +137,32 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         self._run()
         assert self.mock_send.call_count == 0
 
+    def test_a_shift_that_moved_to_a_later_day_is_asked_about_again(self):
+        ae = self._shift_starting_in(20)
+        now = datetime.now(_tz.utc)
+        AmbassadorEvent.objects.filter(id=ae.id).update(
+            confirmation_requested_at=now - timedelta(days=3),
+            unconfirmed_alerted_at=now - timedelta(days=2),
+        )
+        assert [self._count_emails(), self._count_emails()] == [1, 0]
+        ae.refresh_from_db()
+        assert ae.confirmation_requested_at >= now
+        assert ae.unconfirmed_alerted_at is None
+        # On the day: asked 25 hours before the start is not an old question.
+        AmbassadorEvent.objects.filter(id=ae.id).update(
+            confirmation_requested_at=ae.event.start_time - timedelta(hours=25)
+        )
+        assert self._count_emails() == 0
+
+    def test_the_search_for_shifts_to_ask_about_is_one_plain_query(self):
+        from events.management.commands.send_shift_confirmations import (
+            shifts_to_ask_about,
+        )
+
+        sql = str(shifts_to_ask_about(datetime.now(_tz.utc), 26).query)
+        assert '"confirmation_requested_at" IS NULL OR' in sql
+        assert "DISTINCT" not in sql
+
     def test_already_confirmed_shift_is_not_asked(self):
         ae = self._shift_starting_in(20)
         AmbassadorEvent.objects.filter(id=ae.id).update(
@@ -143,6 +170,23 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         )
         self._run()
         self.mock_send.assert_not_called()
+
+    def test_somebody_who_already_checked_in_is_not_asked(self):
+        """The check-in link books people as they arrive, before the start."""
+        here = self._shift_starting_in(0.2)
+        later = self._shift_starting_in(20)
+        source, _ = Source.objects.get_or_create(name="clock_in")
+        Attendance.objects.create(
+            ambassador=self.ambassador,
+            event=here.event,
+            source=source,
+            clock_time=datetime.now(_tz.utc),
+        )
+        self._run()
+        [asked] = self.mock_send.call_args_list
+        assert asked.kwargs["data"]["ambassadorEventUuid"] == str(later.uuid)
+        here.refresh_from_db()
+        assert here.confirmation_requested_at is None
 
     def test_unapproved_shift_is_not_asked(self):
         self._shift_starting_in(20, approved=False)
@@ -200,6 +244,80 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         ae.refresh_from_db()
         assert ae.confirmation_requested_at is None
 
+    # ---------- Each message goes once ----------
+
+    def _count_emails(self, answer=True):
+        """Run the job; return how many emails were handed over."""
+        error = answer if isinstance(answer, Exception) else None
+        with patch(
+            "utils.mailer.Mailer.send_now", side_effect=error, return_value=answer
+        ) as send:
+            self._run()
+        return send.call_count
+
+    def test_an_ask_is_stamped_before_it_goes_and_taken_back_if_refused(self):
+        PushDevice.objects.all().delete()
+        ae = self._shift_starting_in(20)
+        stamps = []
+
+        def refuse():
+            ae.refresh_from_db()
+            stamps.append(ae.confirmation_requested_at is not None)
+            return False
+
+        with patch("utils.mailer.Mailer.send_now", side_effect=refuse):
+            self._run()
+        ae.refresh_from_db()
+        assert stamps == [True]
+        assert ae.confirmation_requested_at is None
+        assert self._count_emails() == 1
+        assert self._count_emails() == 0
+
+    @pytest.mark.parametrize("starts_in", [20, 2])
+    def test_a_refused_message_is_not_lost_when_the_database_drops(self, starts_in):
+        """The ask to the person (20 hours ahead), and the staff alert (2)."""
+        PushDevice.objects.all().delete()
+        ae = self._shift_starting_in(starts_in)
+        if starts_in == 2:
+            AmbassadorEvent.objects.filter(id=ae.id).update(
+                confirmation_requested_at=datetime.now(_tz.utc) - timedelta(hours=20)
+            )
+
+        def refuse():
+            end_this_connection()
+            return False
+
+        with patch("utils.mailer.Mailer.send_now", side_effect=refuse):
+            self._run()
+        assert self._count_emails() == 1
+
+    def test_an_ask_that_may_have_gone_out_is_not_repeated(self):
+        PushDevice.objects.all().delete()
+        self._shift_starting_in(20)
+        no_answer = OSError("no answer")
+        setattr(no_answer, "may_have_gone_out", True)
+        assert self._count_emails(no_answer) == 1
+        assert self._count_emails() == 0
+
+    def test_a_run_that_stops_halfway_does_not_ask_the_first_again(self):
+        PushDevice.objects.all().delete()
+        self._shift_starting_in(20)
+        self._shift_starting_in(21)
+        with patch("utils.mailer.Mailer.send_now", side_effect=[True, KeyboardInterrupt()]):
+            with pytest.raises(KeyboardInterrupt):
+                self._run()
+        assert self._count_emails() == 0
+
+    def test_the_staff_alert_goes_once_and_is_not_lost(self):
+        ae = self._shift_starting_in(2)
+        AmbassadorEvent.objects.filter(id=ae.id).update(
+            confirmation_requested_at=datetime.now(_tz.utc) - timedelta(hours=20)
+        )
+        assert self._count_emails(False) == 1
+        assert self._count_emails(OSError("could not connect")) == 1
+        assert self._count_emails() == 1
+        assert self._count_emails() == 0
+
     # ---------- Phase B: morning-of unconfirmed alert ----------
 
     def test_unconfirmed_shift_starting_soon_alerts_ignite(self):
@@ -210,7 +328,7 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         self._run()
         assert len(mail.outbox) == 1
         msg = mail.outbox[0]
-        assert msg.to == ["ops@ignite.test"]
+        assert msg.to == ["ops@igniteproductions.co"]  # staff only
         assert "unconfirmed BA" in msg.subject
         assert "ba-conf@test.com" in msg.body
         assert "no reply to the confirmation push" in msg.body

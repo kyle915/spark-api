@@ -3,6 +3,7 @@ silent when empty."""
 import datetime
 import io
 from decimal import Decimal
+from unittest import mock
 
 import pytest
 from django.core import mail
@@ -12,6 +13,7 @@ from django.utils import timezone
 from ambassadors.models import Ambassador, MileageSession
 from events.models import Event
 from events.tests.base import EventsGraphQLTestCase
+from utils.send_once import NotAccepted
 
 
 @pytest.mark.django_db(transaction=True)
@@ -89,3 +91,30 @@ class TestWeeklyMileageReport(EventsGraphQLTestCase):
         report = self._run()
         assert "Nothing to report" in report
         assert len(mail.outbox) == 0
+
+    def test_a_week_is_reported_once_unless_a_person_names_it(self):
+        # Wednesday of the week after: the job is two days late.
+        late = datetime.datetime(2026, 7, 1, 13, 0, tzinfo=datetime.timezone.utc)
+
+        def scheduled():
+            out = io.StringIO()
+            with mock.patch(
+                "ambassadors.management.commands.weekly_mileage_report.timezone.localdate",
+                return_value=late.date(),
+            ):
+                call_command("weekly_mileage_report", stdout=out)
+            return out.getvalue()
+
+        assert "Report emailed." in scheduled()
+        assert "Already emailed" in scheduled()
+        assert len(mail.outbox) == 1
+        assert "Report emailed." in self._run()
+        assert len(mail.outbox) == 2
+        assert "Already emailed" in scheduled()
+
+    def test_a_refused_report_fails_the_run_and_is_sent_by_the_next(self):
+        with mock.patch("utils.mailer.Mailer.send_now", return_value=False):
+            with pytest.raises(NotAccepted):
+                self._run()
+        assert "Report emailed." in self._run()
+        assert len(mail.outbox) == 1

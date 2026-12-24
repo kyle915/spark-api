@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+import json
 import logging
 import threading
 import traceback
@@ -15,7 +16,7 @@ from typing import Any, Iterator
 
 import psycopg
 from django.conf import settings
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpRequest, HttpResponseBase, JsonResponse
 
 from digest.cron_google_auth import SigningKeysUnavailable, google_signed
 
@@ -42,6 +43,22 @@ def _concise_exc(exc: BaseException) -> dict[str, str]:
     }
 
 
+# Known to this process only, and kept as an attribute of the request object. A
+# caller sends an address, headers and a body, and none of them become one.
+_CHECKED = object()
+
+
+def mark_checked(request: HttpRequest) -> None:
+    """Note that this request may run jobs.
+
+    ``_check_secret`` does it for a caller it lets in. The server does it for a
+    request it made itself, when one job runs other jobs' endpoints as its
+    steps: its own caller was checked, and Google's signature opens that one
+    address, not each step's.
+    """
+    setattr(request, "_cron_caller", _CHECKED)
+
+
 def _check_secret(request: HttpRequest) -> JsonResponse | None:
     """Return a JsonResponse (401/503) if the request fails secret
     validation; None when the caller may proceed.
@@ -49,9 +66,12 @@ def _check_secret(request: HttpRequest) -> JsonResponse | None:
     The header key opens every endpoint. A request without it may instead
     carry Google's signature, for the endpoints Cloud Scheduler calls.
     """
+    if getattr(request, "_cron_caller", None) is _CHECKED:
+        return None
     if "X-Cron-Secret" not in request.headers:
         try:
             if google_signed(request):
+                mark_checked(request)
                 return None
         except SigningKeysUnavailable:
             return JsonResponse(
@@ -72,11 +92,38 @@ def _check_secret(request: HttpRequest) -> JsonResponse | None:
     provided = request.headers.get("X-Cron-Secret", "")
     # Constant-time compare to dodge timing-side-channel attacks.
     import hmac as _hmac
-    if not _hmac.compare_digest(str(provided), str(expected)):
+    # As bytes: compare_digest raises on text with letters outside ASCII.
+    if not _hmac.compare_digest(str(provided).encode(), str(expected).encode()):
         return JsonResponse(
             {"ok": False, "error": "unauthorized"}, status=401
         )
+    mark_checked(request)
     return None
+
+
+def locked_answer() -> JsonResponse:
+    """For a job that emails or texts people and found another run at work. Not
+    a success: the caller tries again, or shows that nothing was done."""
+    return JsonResponse({"ok": False, "skipped": "locked"}, status=409)
+
+
+def job_ran(request: HttpRequest, response: HttpResponseBase) -> bool:
+    """Whether this counts as the job's last run, for the health check.
+
+    Not for a caller that no check let in, whatever it was answered: anybody can
+    send OPTIONS and get a 200, or make an endpoint fail. Not for a practice
+    run, and not for a run that stood down.
+    """
+    if getattr(request, "_cron_caller", None) is not _CHECKED:
+        return False
+    asked = request.GET.get("dry_run") or request.POST.get("dry_run") or ""
+    if asked.strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    try:
+        answer = json.loads(getattr(response, "content", b""))
+    except ValueError:
+        return True
+    return not (isinstance(answer, dict) and answer.get("skipped") == "locked")
 
 
 # (lock, thread, asyncio task or None) for every run in this process that holds
@@ -129,7 +176,7 @@ def _release_guard(guard: psycopg.Connection[Any], clean_name: str) -> None:
 
 
 @contextmanager
-def cron_advisory_lock(lock_name: str) -> Iterator[bool]:
+def cron_advisory_lock(lock_name: str, *, needed: bool = True) -> Iterator[bool]:
     """Let one run of a cron job work at a time, across all servers.
 
     Yields ``True`` when this run may work and ``False``, without waiting, when
@@ -144,10 +191,16 @@ def cron_advisory_lock(lock_name: str) -> Iterator[bool]:
     job stays guarded until the work is really over. Taking the same lock again
     on that thread is part of the same run and yields ``True``.
 
-    Yields ``True`` without a guard on other databases (local SQLite tests) and
+    Yields ``True`` without a guard when it is not ``needed`` (a dry run, or a
+    run for one brand of a job that writes down each message: neither may make
+    the scheduled run stand down), on other databases (local SQLite tests) and
     when the guard's connection cannot be opened.
     """
     from django.db import connection
+
+    if not needed:
+        yield True
+        return
 
     clean_name = f"spark:cron:{(lock_name or '').strip()}"
     if getattr(connection, "vendor", "") != "postgresql":

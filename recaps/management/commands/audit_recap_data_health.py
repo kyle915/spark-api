@@ -17,7 +17,9 @@ flags results that can't be right:
 READ-ONLY. Window defaults to the current calendar year (matching the
 dashboard); ``--all-time`` / ``--year N`` override. ``--tenant-slug`` scopes
 to one client; otherwise every tenant with custom recaps is scanned. With
-``--email`` a digest of the flags goes to the Ignite team. Prod:
+``--email`` a digest of the flags goes to the Ignite team, once a week
+(``utils/send_once.py``); ``--force-email``, or naming a tenant, is a person
+asking for it and always sends. Prod:
 ``/internal/cron/recap-data-health`` + the ``recap-data-health`` workflow.
 """
 
@@ -30,8 +32,10 @@ import time
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
+from utils.send_once import ALREADY_SENT, SENT, ops_week, send_once
+
 CHUNK_SIZE = 500
-DUPLICATE_EMAIL_GUARD_HOURS = 12
+SENT_KIND = "recap_data_health"
 
 FESTIVAL_MAX_CONSUMERS = 10_000
 FESTIVAL_MAX_UNITS = 15_000
@@ -109,10 +113,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--force-email",
             action="store_true",
-            help=(
-                "Send the flag digest even if recap-data-health already "
-                f"completed within the last {DUPLICATE_EMAIL_GUARD_HOURS}h."
-            ),
+            help="Send the flag digest even if this week's has already gone out.",
         )
 
     def handle(self, *args, **opts):
@@ -258,32 +259,19 @@ class Command(BaseCommand):
             )
 
         if flags and opts["email"]:
-            if (
-                not opts.get("force_email")
-                and not opts["tenant_slug"]
-                and self._recent_successful_cron_run(hours=DUPLICATE_EMAIL_GUARD_HOURS)
-            ):
-                w(
-                    "Flag digest skipped (recap-data-health already succeeded "
-                    f"within the last {DUPLICATE_EMAIL_GUARD_HOURS}h; "
-                    "pass --force-email to override)."
-                )
-            else:
-                self._send_digest(flags, scope)
+            outcome = self._send_digest(
+                flags,
+                scope,
+                tenant_id=tenant.id if tenant is not None else None,
+                again=bool(opts.get("force_email") or tenant is not None),
+            )
+            if outcome == SENT:
                 w(self.style.SUCCESS("Flag digest emailed."))
-
-    def _recent_successful_cron_run(self, *, hours: int) -> bool:
-        try:
-            from digest.models import CronRun
-
-            cutoff = timezone.now() - datetime.timedelta(hours=hours)
-            return CronRun.objects.filter(
-                name="recap-data-health",
-                last_ok=True,
-                last_run_at__gte=cutoff,
-            ).exists()
-        except Exception:  # noqa: BLE001
-            return False
+            elif outcome == ALREADY_SENT:
+                w(
+                    "Flag digest skipped (this week's has already gone out; "
+                    "pass --force-email to send it again)."
+                )
 
     def _flag(
         self, cr, reason: str, extra: str | None, *, program: str = "retail"
@@ -303,16 +291,18 @@ class Command(BaseCommand):
             "reason": reason + (f" [{extra}]" if extra else ""),
         }
 
-    def _send_digest(self, flags: list[dict], scope: str) -> None:
+    def _send_digest(
+        self, flags: list[dict], scope: str, *, tenant_id: int | None, again: bool
+    ) -> str | None:
         import html as _html
 
-        from tenants.support import _resolve_ignite_recipients
+        from tenants.support import staff_recipients
         from utils.mailer import Envelope, Mailer
 
-        recipients = _resolve_ignite_recipients()
+        recipients = staff_recipients()
         if not recipients:
             self.stdout.write("  [digest] No Ignite recipients — skipped.")
-            return
+            return None
 
         needs_review = [f for f in flags if not f.get("approved")]
         historical = [f for f in flags if f.get("approved")]
@@ -382,4 +372,10 @@ class Command(BaseCommand):
                     to_emails=recipients,
                 )
 
-        _HealthMailer().send_now()
+        return send_once(
+            SENT_KIND,
+            f"{ops_week().isoformat()}:{scope}",
+            _HealthMailer().send_now,
+            tenant_id=tenant_id,
+            again=again,
+        )

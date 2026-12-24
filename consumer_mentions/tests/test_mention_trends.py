@@ -821,4 +821,4 @@ def test_a_run_where_every_brand_fails_is_not_reported_as_fine(client, settings)
     with patch("consumer_mentions.tagging.tag_tenant", side_effect=TypeError("boom")):
         reply = client.post(url, HTTP_X_CRON_SECRET="s3cret")
     assert reply.status_code == 500
-    assert reply.json()["ok"] is False and "every brand failed" in reply.json()["detail"]
+    assert reply.json()["ok"] is False and "1 of 1 brands failed" in reply.json()["detail"]

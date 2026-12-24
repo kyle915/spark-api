@@ -8,25 +8,37 @@ from __future__ import annotations
 
 import asyncio
 import time
+from urllib.parse import urlencode
 
 import httpx
 import jwt
 import pytest
 from asgiref.sync import async_to_sync
 from cryptography.hazmat.primitives.asymmetric import rsa
-from django.test import AsyncClient, Client
+from django.test import AsyncClient, Client, RequestFactory
 
-from digest import cron_google_auth
+from digest import cron_core, cron_google_auth
 from digest.models import CronRun
 
 ACCOUNT = "scheduler@example-project.iam.gserviceaccount.com"
 AUDIENCE = "https://api.example.test"
-OPEN = "/internal/cron/auto-clock-out"
 
 GOOGLE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 _real_fetch_keys = cron_google_auth._fetch_keys
+
+
+def _planned(name: str) -> list[str]:
+    """Every address Google may call for this endpoint."""
+    return [
+        f"/internal/cron/{name}?{urlencode(settings)}"
+        for settings in cron_google_auth.GOOGLE_SIGNED_ENDPOINTS[name]
+    ]
+
+
+OPEN = _planned("auto-clock-out")[0]
+PLANNED = [url for name in cron_google_auth.GOOGLE_SIGNED_ENDPOINTS for url in _planned(name)]
 
 pytestmark = pytest.mark.django_db
 
@@ -68,6 +80,10 @@ def _get(token=None, *, path=OPEN, scheme="Bearer", **headers):
     if token is not None:
         headers["Authorization"] = f"{scheme} {token}"
     return Client().get(path, headers=headers)
+
+
+def _post(path, **headers):
+    return Client().post(path, headers={"Authorization": f"Bearer {_token()}", **headers})
 
 
 def test_a_google_signed_request_is_let_in_and_recorded():
@@ -116,8 +132,8 @@ def test_a_token_signed_another_way_is_refused():
 @pytest.mark.parametrize(
     "path",
     [
-        "/internal/cron/send-admin-digest",
-        "/internal/cron/shift-ops-tick",
+        "/internal/cron/send-admin-digest?dry_run=true",
+        "/internal/cron/check-pilot-lifecycle?dry_run=true",
         "/internal/cron/recap-nudges",
     ],
 )
@@ -126,16 +142,111 @@ def test_the_token_opens_only_listed_endpoints(path):
     assert _get(path=path, **{"X-Cron-Secret": "header-key"}).status_code == 200
 
 
-def test_clock_links_accepts_the_token_for_sync_only():
-    def post(query):
-        return Client().post(
-            f"/internal/cron/clock-links{query}",
-            headers={"Authorization": f"Bearer {_token()}"},
-        )
+# What the ten-minute job runs, each with an address of its own.
+TICK_STEPS = {
+    "ambassador-job-reminders",
+    "send-open-shift-alerts",
+    "shift-sms",
+    "send-event-confirmations",
+    "noshow-cascade",
+    "clock-links",
+}
+TICK = "/internal/cron/shift-ops-tick?dry_run=false"
 
-    assert post("?action=sync").status_code == 200
+
+@pytest.mark.django_db(transaction=True)
+def test_the_token_runs_every_step_of_the_ten_minute_job():
+    answer = _post(TICK)
+    assert answer.status_code == 200, answer.content
+    assert answer.json()["failed"] == []
+    assert set(CronRun.objects.values_list("name", flat=True)) == {"shift-ops-tick", *TICK_STEPS}
+
+
+@pytest.mark.parametrize("step", sorted(TICK_STEPS))
+def test_the_token_opens_no_step_on_its_own(step):
+    path = f"/internal/cron/{step}"
+    for query in ("", "?dry_run=true", "?dry_run=false"):
+        assert _post(path + query).status_code == 401, query
+    assert not CronRun.objects.exists()
+
+
+@pytest.mark.parametrize("step", sorted(TICK_STEPS))
+def test_nobody_can_pose_as_the_ten_minute_job(step):
+    """The mark it puts on its own calls is an object in this process."""
+    name, value = "_cron_caller", "object"
+    for headers in (
+        {name: value},
+        {"X-Cron-Caller": value, "Cron-Caller": value},
+        {"Cookie": f"{name}={value}"},
+        {"X-Cron-Secret": value},
+    ):
+        response = Client().post(
+            f"/internal/cron/{step}?{name}={value}", {name: value}, headers=headers
+        )
+        assert response.status_code == 401, headers
+
+
+@pytest.mark.parametrize("path", [OPEN, TICK, "/internal/cron/abuse-usage-watch"])
+def test_a_caller_without_a_key_cannot_make_a_job_look_alive(path):
+    """Whatever the answer is: anybody gets a 200 for OPTIONS."""
+    for method in ("options", "put", "delete", "head", "get", "post"):
+        getattr(Client(), method)(path)
+        assert not CronRun.objects.exists(), method
+
+
+def test_a_key_with_odd_letters_is_refused_not_an_error():
+    answer = Client().post(OPEN, headers={"X-Cron-Secret": "k\u00e9y"})
+    assert answer.status_code == 401
+    assert not CronRun.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("path", ["shift-ops-tick", "shift-sms", "inventory-ops-alerts"])
+def test_a_practice_run_is_not_the_last_run(path):
+    key = {"X-Cron-Secret": "header-key"}
+    path = f"/internal/cron/{path}"
+    assert Client().post(f"{path}?dry_run=true", headers=key).status_code == 200
+    assert Client().post(path, {"dry_run": "1"}, headers=key).status_code == 200
+    assert not CronRun.objects.exists()
+    assert Client().post(path, headers=key).status_code == 200
+    assert CronRun.objects.exists()
+
+
+def test_only_the_mark_itself_opens_the_door():
+    request = RequestFactory().post("/internal/cron/shift-sms")
+    for forged in (True, "object", object(), cron_core.mark_checked):
+        setattr(request, "_cron_caller", forged)
+        refused = cron_core._check_secret(request)
+        assert refused is not None and refused.status_code == 401
+    cron_core.mark_checked(request)
+    assert cron_core._check_secret(request) is None
+
+
+def test_clock_links_accepts_the_token_for_sync_only():
+    path = "/internal/cron/clock-links"
+    assert _post(f"{path}?action=sync&apply=true").status_code == 200
     for query in ("", "?action=list", "?action=purge-session", "?action=sync&action=list"):
-        assert post(query).status_code == 401, query
+        assert _post(path + query).status_code == 401, query
+
+
+@pytest.mark.parametrize("url", PLANNED)
+def test_the_token_opens_a_job_with_its_exact_settings_only(monkeypatch, url):
+    allowed = cron_google_auth._endpoint_allowed
+    path, _, query = url.partition("?")
+    settings = query.split("&") if query else []
+    asked = RequestFactory()
+
+    assert allowed(asked.post(url))
+    for wrong in (
+        [*settings, "tenant_id=1"],
+        [*settings, "limit=500", "limit=500"],
+        *([s for s in settings if s != left_out] for left_out in settings),
+        *([f"{s}0" if s == changed else s for s in settings] for changed in settings),
+        *([*settings, twice] for twice in settings),
+    ):
+        assert not allowed(asked.post(f"{path}?{'&'.join(wrong)}")), wrong
+    assert not allowed(asked.post(url, {"tenant_id": "1"}))
+    assert not allowed(asked.post(f"{path}/?{query}"))
 
 
 @pytest.mark.parametrize("name", ["CRON_GOOGLE_SERVICE_ACCOUNT", "CRON_GOOGLE_AUDIENCE"])
@@ -163,8 +274,8 @@ def test_says_so_when_google_keys_cannot_be_fetched(monkeypatch):
 
 
 @pytest.mark.parametrize("method", ["get", "post"])
-@pytest.mark.parametrize("name", sorted(cron_google_auth.GOOGLE_SIGNED_ENDPOINTS))
-def test_the_key_download_never_holds_up_other_requests(monkeypatch, name, method):
+@pytest.mark.parametrize("url", PLANNED)
+def test_the_key_download_never_holds_up_other_requests(monkeypatch, url, method):
     """Downloading on the event loop would freeze everyone on that server copy."""
     on_the_event_loop: list[bool] = []
 
@@ -178,15 +289,11 @@ def test_the_key_download_never_holds_up_other_requests(monkeypatch, name, metho
         raise OSError("no network")  # refused here, so no job starts
 
     monkeypatch.setattr(cron_google_auth, "_fetch_keys", fail)
-    needs = cron_google_auth.GOOGLE_SIGNED_ENDPOINTS[name]
-    query = "&".join(f"{key}={value}" for key, value in needs.items())
     response = async_to_sync(getattr(AsyncClient(), method))(
-        f"/internal/cron/{name}?{query}",
-        headers={"Authorization": f"Bearer {_token()}"},
+        url, headers={"Authorization": f"Bearer {_token()}"}
     )
-    if method == "get" and name in ("clock-links", "read-recap-receipts"):
-        assert response.status_code == 405  # these take POST only
-        return
+    if method == "get" and response.status_code == 405:
+        return  # it takes POST only
     assert response.status_code == 503
     assert on_the_event_loop == [False]
 

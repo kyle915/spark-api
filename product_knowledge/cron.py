@@ -15,6 +15,7 @@ from datetime import datetime, timezone as dt_timezone
 import io
 import json
 import logging
+import time
 
 from django.core.management import call_command
 from django.db.models import Max
@@ -27,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_REFRESH_ALL_LIMIT = 5
 _MAX_REFRESH_ALL_LIMIT = 25
+# No other brand is started after this. One brand may take four minutes
+# (CRON_BUDGET_SECONDS) and Cloud Run ends a request after 15.
+_REFRESH_ALL_SECONDS = 600
 
 
 def _param(request: HttpRequest, name: str) -> str:
@@ -148,13 +152,19 @@ class RefreshProductKnowledgeView(View):
 
             refreshed: list[dict] = []
             errors: list[dict] = []
+            started = time.monotonic()
             for tid in selected:
+                if time.monotonic() - started > _REFRESH_ALL_SECONDS:
+                    break
                 out = io.StringIO()
                 cmd_args = ["--tenant", str(tid), "--scope", scope]
                 if dry_run:
                     cmd_args.append("--dry-run")
                 try:
-                    call_command("refresh_product_knowledge", *cmd_args, stdout=out)
+                    with cron_advisory_lock(f"refresh-product-knowledge:{tid}") as free:
+                        if not free:
+                            continue  # somebody started this brand by hand
+                        call_command("refresh_product_knowledge", *cmd_args, stdout=out)
                     refreshed.append({"tenant_id": int(tid), "log": out.getvalue().strip()})
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("refresh-product-knowledge batch failed tenant=%s", tid)

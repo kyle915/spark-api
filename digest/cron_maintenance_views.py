@@ -19,7 +19,7 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from digest.cron_core import _check_secret, _concise_exc
+from digest.cron_core import _check_secret, _concise_exc, locked_answer
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +30,10 @@ def _call_command(*args, **kwargs):
     return cron_views.call_command(*args, **kwargs)
 
 
-def _cron_advisory_lock(lock_name: str):
+def _cron_advisory_lock(lock_name: str, **options: bool):
     from digest import cron_views
 
-    return cron_views.cron_advisory_lock(lock_name)
+    return cron_views.cron_advisory_lock(lock_name, **options)
 
 
 def _delegated_dry_run_command(*args, **kwargs):
@@ -803,7 +803,7 @@ class AuditTenantOnboardingView(View):
         execute: "1"/"true"/"yes" (all default OFF).
       - notify: "1"/"true"/"yes" — email the Ignite team when the audit finds
         a regression (seed gaps or cross-tenant files). Quiet runs send
-        nothing. Used by the weekly scheduled run.
+        nothing, and a week gets one email. Used by the weekly scheduled run.
     """
 
     def post(self, request: HttpRequest) -> HttpResponse:
@@ -823,15 +823,18 @@ class AuditTenantOnboardingView(View):
 
         out = io.StringIO()
         try:
-            _call_command(
-                "audit_tenant_onboarding",
-                stdout=out,
-                execute=execute,
-                seed_file_categories=seed_file_categories,
-                seed_defaults=seed_defaults,
-                rehome_foreign_files=rehome_foreign_files,
-                notify=notify,
-            )
+            with _cron_advisory_lock("audit-tenant-onboarding", needed=execute or notify) as acquired:
+                if not acquired:
+                    return locked_answer()
+                _call_command(
+                    "audit_tenant_onboarding",
+                    stdout=out,
+                    execute=execute,
+                    seed_file_categories=seed_file_categories,
+                    seed_defaults=seed_defaults,
+                    rehome_foreign_files=rehome_foreign_files,
+                    notify=notify,
+                )
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Tenant onboarding audit cron failed")
             return JsonResponse(
@@ -1822,15 +1825,18 @@ class AuditBrandGroupSheetConfigView(View):
             kwargs["alert"] = True
 
         out = io.StringIO()
-        try:
-            _call_command("audit_brand_group_sheet_config", stdout=out, **kwargs)
-        except Exception as exc:  # noqa: BLE001 — surface to caller
-            logger.exception("audit-brand-group-sheet-config cron failed")
-            return JsonResponse(
-                {"ok": False, "error": "command-failed", "detail": str(exc),
-                 "log": out.getvalue()},
-                status=500,
-            )
+        with _cron_advisory_lock("audit-brand-group-sheet-config") as acquired:
+            if not acquired:
+                return JsonResponse({"ok": True, "skipped": "locked"})
+            try:
+                _call_command("audit_brand_group_sheet_config", stdout=out, **kwargs)
+            except Exception as exc:  # noqa: BLE001 — surface to caller
+                logger.exception("audit-brand-group-sheet-config cron failed")
+                return JsonResponse(
+                    {"ok": False, "error": "command-failed", "detail": str(exc),
+                     "log": out.getvalue()},
+                    status=500,
+                )
         return JsonResponse({"ok": True, "log": out.getvalue()})
 
     def post(self, request: HttpRequest) -> HttpResponse:

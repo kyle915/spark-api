@@ -17,16 +17,25 @@ covers the most recent FULLY-ELAPSED calendar month (never the in-progress
 current month — reporting a partial month would understate the program, the
 same partial-period distortion :func:`recaps.tenant_overview.tenant_kpi_comparison`
 guards against). For a "now" anywhere in June 2026 the default period is May
-2026. Override with ``--month YYYY-MM``.
+2026. Override with ``--month YYYY-MM``; a month that is not over is refused,
+because its report would use up the one the scheduled run sends.
 
 Resilience. Each tenant is wrapped in its own ``try / except`` +
 ``logger.exception`` so one tenant's failure (bad data, a render error, a mail
-hiccup) is logged and skipped — it never aborts the run for the others.
+hiccup) is logged and skipped — it never aborts the run for the others. The run
+then fails with the list, so it can be started again.
+
+Once. A tenant gets one report per reported month, however often the command
+runs (``utils/send_once.py``): a second run sends only what did not go out.
+
+New brands. One that joined after the month ended is skipped when it has no
+events or recaps in that month.
 
 Flags:
     --dry-run            Generate the PDF + log the recipients, but send NOTHING.
     --tenant <id>        Only this tenant (for testing a single brand).
     --month YYYY-MM      Override the reporting month (default: prior complete month).
+    --resend             Send this tenant's report again (needs --tenant).
 
 Usage:
     python manage.py send_scheduled_client_reports
@@ -38,7 +47,7 @@ scheduled jobs run via a GitHub Actions workflow that POSTs an
 ``/internal/cron/<name>`` endpoint on Cloud Run (secret-gated by
 ``X-Cron-Secret`` → ``settings.INTERNAL_CRON_SECRET``), which calls this command
 through ``django.core.management.call_command`` — see ``digest/cron_views.py`` +
-``digest/urls.py`` and ``.github/workflows/daily-recap-reminders.yml`` for the
+``digest/urls.py`` and ``.github/workflows/weekly-mileage-report.yml`` for the
 pattern. To schedule this MONTHLY: add a ``SendScheduledClientReportsView`` to
 ``digest/cron_views.py`` (register it in ``_registered_views`` so ``digest/urls.py``
 mounts it) that ``call_command("send_scheduled_client_reports", ...)``, then add
@@ -57,13 +66,22 @@ from django.utils import timezone
 
 from recaps.client_report import (
     ClientMonthlyReportError,
+    _month_window,
     build_client_monthly_report_pdf,
 )
 from recaps.envelopes import ClientMonthlyReportMailer
-from recaps.tenant_overview import _MONTH_ABBR, _add_months
+from recaps.tenant_overview import (
+    _MONTH_ABBR,
+    _add_months,
+    _tenant_event_recap_counts_window,
+)
 from tenants.models import Tenant, monthly_report_subscriber_emails
+from utils.mailer import may_have_gone_out
+from utils.send_once import ALREADY_SENT, NOBODY, already_sent, ops_day, send_once
 
 logger = logging.getLogger(__name__)
+
+SENT_KIND = "monthly_client_report"
 
 
 def merge_report_recipients(*groups) -> list[str]:
@@ -88,10 +106,18 @@ def _prior_complete_month(now=None) -> tuple[int, int]:
     "current = most recent complete month" rule
     :func:`recaps.tenant_overview._month_comparison_windows` uses, via the same
     :func:`_add_months` helper. For a June-2026 ``now`` this returns
-    ``(2026, 5)``.
+    ``(2026, 5)``. The month ends when it ends where we work.
     """
-    now = now or timezone.now()
-    return _add_months(now.year, now.month, -1)
+    today = ops_day(now or timezone.now())
+    return _add_months(today.year, today.month, -1)
+
+
+def _joined_after(tenant: Tenant, year: int, month: int) -> bool:
+    """True for a brand that is newer than the month and has nothing in it."""
+    window = _month_window(year, month)
+    return tenant.created_at >= window[1] and not any(
+        _tenant_event_recap_counts_window(tenant.id, window)
+    )
 
 
 def _parse_month_arg(value: str) -> tuple[int, int]:
@@ -146,16 +172,30 @@ class Command(BaseCommand):
             default=None,
             help="Override reporting month as YYYY-MM (default: prior complete month).",
         )
+        parser.add_argument(
+            "--resend",
+            action="store_true",
+            help="Send this month's report again to a tenant that has it. Requires --tenant.",
+        )
 
     def handle(self, *args, **opts):
         dry_run = bool(opts["dry_run"])
         only_tenant = opts.get("tenant")
+        resend = bool(opts["resend"])
+        if resend and only_tenant is None:
+            raise CommandError("--resend requires --tenant")
 
         if opts.get("month"):
             year, month = _parse_month_arg(opts["month"])
+            if not dry_run and (year, month) > _prior_complete_month():
+                raise CommandError(
+                    f"{_month_label(year, month)} is not over yet. Use --dry-run "
+                    "to look at the report so far."
+                )
         else:
             year, month = _prior_complete_month()
         period_label = _month_label(year, month)
+        sent_key = f"{year:04d}-{month:02d}"
 
         # Candidate tenants: opted-in only. Skip archived clients via the
         # active() convention (an archived tenant should never get email even
@@ -182,7 +222,10 @@ class Command(BaseCommand):
         enabled = 0
         sent = 0
         skipped_no_recipients = 0
-        failed = 0
+        skipped_already_sent = 0
+        skipped_new = 0
+        failed: list[int] = []
+        unsure: list[int] = []
 
         for tenant in tenants.iterator():
             enabled += 1
@@ -200,6 +243,25 @@ class Command(BaseCommand):
                     skipped_no_recipients += 1
                     self.stdout.write(
                         f"  - {tenant.name} (id={tenant.id}): SKIP — no recipients."
+                    )
+                    continue
+
+                if (
+                    not dry_run
+                    and not resend
+                    and already_sent(SENT_KIND, sent_key, tenant_id=tenant.id)
+                ):
+                    skipped_already_sent += 1
+                    self.stdout.write(
+                        f"  - {tenant.name} (id={tenant.id}): SKIP — already sent."
+                    )
+                    continue
+
+                if _joined_after(tenant, year, month):
+                    skipped_new += 1
+                    self.stdout.write(
+                        f"  - {tenant.name} (id={tenant.id}): SKIP — joined after "
+                        f"{period_label}, nothing to report."
                     )
                     continue
 
@@ -221,23 +283,38 @@ class Command(BaseCommand):
                     pdf_bytes=pdf_bytes,
                     pdf_filename=filename,
                 )
-                mailer.send()
+                outcome = send_once(
+                    SENT_KIND,
+                    sent_key,
+                    mailer.send_now,
+                    tenant_id=tenant.id,
+                    again=resend,
+                )
+                if outcome == ALREADY_SENT:
+                    skipped_already_sent += 1
+                    continue
+                if outcome == NOBODY:
+                    skipped_no_recipients += 1
+                    self.stdout.write(
+                        f"  - {tenant.name} (id={tenant.id}): SKIP — nobody to send to."
+                    )
+                    continue
                 sent += 1
                 self.stdout.write(
                     f"  - {tenant.name} (id={tenant.id}): sent to "
                     f"{len(recipients)} recipient(s)."
                 )
             except ClientMonthlyReportError:
-                failed += 1
+                failed.append(tenant.id)
                 logger.exception(
                     "Scheduled report: PDF generation failed for tenant=%s (%s).",
                     tenant.id,
                     getattr(tenant, "name", None),
                 )
-            except Exception:
+            except Exception as exc:
                 # One tenant's failure (data / mail / anything) must not abort
                 # the whole run — log it and move on.
-                failed += 1
+                (unsure if may_have_gone_out(exc) else failed).append(tenant.id)
                 logger.exception(
                     "Scheduled report: unexpected failure for tenant=%s (%s).",
                     tenant.id,
@@ -247,16 +324,34 @@ class Command(BaseCommand):
         summary = (
             f"Done — period {period_label}: {enabled} enabled tenant(s), "
             f"{sent} sent, {skipped_no_recipients} skipped (no recipients), "
-            f"{failed} failed."
+            f"{skipped_already_sent} skipped (already sent), "
+            f"{skipped_new} skipped (joined later), "
+            f"{len(failed) + len(unsure)} failed."
         )
         if dry_run:
             summary = (
                 f"Done (DRY-RUN, nothing sent) — period {period_label}: "
                 f"{enabled} enabled tenant(s), "
                 f"{skipped_no_recipients} would-skip (no recipients), "
-                f"{failed} failed."
+                f"{skipped_new} would-skip (joined later), "
+                f"{len(failed)} failed."
             )
         self.stdout.write(self.style.SUCCESS(summary))
+        problems = []
+        if failed:
+            problems.append(
+                f"{len(failed)} report(s) for {period_label} failed "
+                f"(tenant ids {', '.join(map(str, failed))}). Each error is in the "
+                "log. Start the job again to send only the ones that did not go out."
+            )
+        if unsure:
+            problems.append(
+                f"{len(unsure)} report(s) for {period_label} may have gone out: the "
+                f"mail service never said (tenant ids {', '.join(map(str, unsure))}). "
+                "Ask the client, then send it again with --resend --tenant."
+            )
+        if problems:
+            raise CommandError(" ".join(problems))
 
     @staticmethod
     def _pdf_filename(tenant: Tenant, year: int, month: int) -> str:

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from asgiref.sync import async_to_sync
 import json
-from datetime import date
+from datetime import date, timedelta
+from io import StringIO
 from unittest.mock import patch
 
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone
 from gqlauth.models import UserStatus
 
 from events.models import Location, Product, ProductType, Retailer, State
@@ -230,6 +234,31 @@ class PosAutomationAndBuyerDigestTests(TestCase):
                 period_end=date(2026, 10, 18),
             )
             self.assertEqual(skipped["status"], "skipped_not_sent")
+
+    def test_buyer_digest_goes_out_once_a_week(self):
+        set_buyer_weekly_digest(
+            self.access, enabled=True, recipient_emails="buyer@demo.spark"
+        )
+
+        def run(answer=True, **asked):
+            with patch(
+                "pilot.envelopes.BuyerWeeklyDigestMailer.send_now", return_value=answer
+            ) as send:
+                call_command(
+                    "send_weekly_buyer_digest", force=True, stdout=StringIO(), **asked
+                )
+            return send.call_count
+
+        # Refused: the run ends in an error and the next one sends it.
+        with self.assertRaises(CommandError):
+            run(answer=False)
+        self.assertEqual(run(), 1)
+        self.assertEqual(run(), 0)
+        # A person asking for one address, or for a past week, gets a copy.
+        self.assertEqual(run(tenant=self.tenant.id, only_email="buyer@demo.spark"), 1)
+        self.assertEqual(run(period_end="2026-10-18"), 1)
+        with patch("utils.send_once.timezone.now", return_value=timezone.now() + timedelta(days=7)):
+            self.assertEqual(run(), 1)
 
     def test_buyer_digest_skipped_when_opted_out(self):
         result = send_buyer_digest_for_tenant(self.tenant, force=True)

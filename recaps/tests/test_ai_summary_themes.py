@@ -1474,7 +1474,8 @@ class TestSummaryAndThemes(AmbassadorsGraphQLTestCase):
                 f"{CRON_PATH}?dry_run=false", HTTP_X_CRON_SECRET=CRON_SECRET
             )
         body = response.json()
-        assert response.status_code == 200 and body["written"] == 0
+        assert response.status_code == 500 and body["written"] == 0
+        assert body["failed"] == len(body["tenants"])
         assert {t["result"] for t in body["tenants"]} == {"not_written"}
         assert await self._summaries() == []
 

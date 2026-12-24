@@ -49,6 +49,7 @@ class Command(BaseCommand):
             raise CommandError("--sheet-url is only valid with a single tenant.")
         tab = opts["tab"]
         apply = opts["apply"]
+        failed: list[str] = []
 
         for tenant in tenants:
             if sheet_url:
@@ -102,8 +103,13 @@ class Command(BaseCommand):
                         self.stdout.write(
                             self.style.WARNING(f"  Summary FAILED: {summary}")
                         )
+                        failed.append(f"{tenant.slug} (summary)")
             else:
                 self.stdout.write(self.style.ERROR(f"  FAILED: {result}"))
+                failed.append(str(tenant.slug))
+
+        if failed:
+            raise CommandError(f"Sheets not updated: {', '.join(failed)}")
 
     def _resolve(self, opts) -> list:
         if opts.get("tenant_id"):

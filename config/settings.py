@@ -657,6 +657,10 @@ SHIFT_SMS_EVENTS_FROM = env(
 # than this many minutes: a BA who opened the link on the wrong day and
 # clocked straight back out owes no recap. 0 turns the check off.
 SHIFT_SMS_MIN_SHIFT_MINUTES = env.int("SHIFT_SMS_MIN_SHIFT_MINUTES", default=20)
+# From 9 PM to 8 AM where the shift is, holds what can wait, by text and email:
+# a shift has opened up (unless it starts within 3 hours), and your recap is
+# missing or not finished. Shift reminders still go out on time.
+TEXT_QUIET_HOURS_ENABLED = env.bool("TEXT_QUIET_HOURS_ENABLED", default=False)
 QUO_API_BASE_URL = env("QUO_API_BASE_URL", default="https://api.quo.com")
 # Absolute base for backend-rendered public pages linked from emails (e.g. the
 # one-click shift-extension approval page under /api/public/). Uses the custom

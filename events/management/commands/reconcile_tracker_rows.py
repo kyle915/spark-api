@@ -95,6 +95,7 @@ class Command(BaseCommand):
         lo = now - timedelta(days=opts["days_back"])
         hi = now + timedelta(days=opts["days_ahead"])
         total_missing = total_written = total_twin = total_failed = 0
+        unread: list[str] = []
 
         for tenant in tenants:
             sheet_id = _sm.extract_sheet_id(getattr(tenant, "linked_sheet_url", "") or "")
@@ -153,6 +154,7 @@ class Command(BaseCommand):
                     f"  unkeyed-row read failed ({exc}) — proceeding WITHOUT "
                     "the duplicate guard is unsafe, so skipping this tenant"
                 ))
+                unread.append(tenant.slug)
                 continue
 
             for r in missing:
@@ -203,3 +205,8 @@ class Command(BaseCommand):
             f"\"written\": {total_written}, \"twins\": {total_twin}, "
             f"\"failed\": {total_failed}}}"
         )
+        # Said last, so every other row and tenant is already done.
+        if total_failed or unread:
+            raise CommandError(
+                f"{total_failed} row(s) not added; sheet not read for: {', '.join(unread) or 'none'}"
+            )

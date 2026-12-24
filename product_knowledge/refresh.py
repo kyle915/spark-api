@@ -46,6 +46,7 @@ def refresh_tenant(
                 stats = {
                     "complete": False,
                     "message": f"Refresh failed ({type(exc).__name__}).",
+                    "crashed": True,
                 }
             log.finished_at = timezone.now()
             log.ok = bool(stats.get("complete"))

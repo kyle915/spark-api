@@ -948,6 +948,26 @@ class TestJobBoard(EventsGraphQLTestCase):
         os_row.refresh_from_db()
         assert os_row.claimed_at is not None
 
+    @pytest.mark.parametrize("on_the_board", [True, False])
+    def test_an_open_shift_says_who_gave_it_up(self, on_the_board, sent):
+        """Otherwise the shift is offered to that person again."""
+        from jobboard.release import make_shift_release_token
+
+        gig = self._gig("Wynwood Art Walk", days_out=5, count=1)
+        self._apply([gig.uuid])
+        booking = JobBoardBooking.objects.get(event=gig)
+        user = AmbassadorEvent.objects.get(event=gig).ambassador.user
+        token = make_shift_release_token(confirmation=booking.confirmation)
+        if not on_the_board:
+            booking.delete()
+        post = Client().post(
+            f"/api/public/jobs/release/{token}",
+            data=json.dumps({"reason": "Came down with the flu"}),
+            content_type="application/json",
+        )
+        assert post.json()["status"] == "released"
+        assert OpenShift.objects.get(event=gig).released_by == user
+
     def test_self_serve_shift_release_within_36h_blocks_drop_and_escalates_to_staffing(self, sent):
         gig = self._gig("Brickell Night Market", days_out=1, start=time(18, 0), end=time(22, 0), count=1)
         res = self._apply([gig.uuid])

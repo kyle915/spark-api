@@ -246,6 +246,7 @@ class TestDistributorMail(ClientAccessCase):
 
     def test_workspace_seats_follow_the_same_rule(self):
         from billing.email_service import resolve_invoice_recipient_emails
+        from inventory.models import StorageStockItem
         from inventory.service import _send_low_stock_alert
         from pilot.buyer_digest import buyer_digest_recipients
         from pilot.pos_inbound_email import _brand_admin_user_ids
@@ -269,13 +270,12 @@ class TestDistributorMail(ClientAccessCase):
         self.check(_brand_owner_user_ids(b.pk), self.mixed)
         self.check(_brand_admin_user_ids(config), self.client_a)
 
-        with mock.patch("utils.mailer.Mailer.send", autospec=True) as send:
+        with mock.patch(
+            "utils.mailer.Mailer.send_now", autospec=True, return_value=True
+        ) as send:
             _send_low_stock_alert(
-                stand_in(
-                    pk=1, id=1, tenant=a, tenant_id=a.pk, market="Chicago",
-                    sku_label="Can", quantity_on_hand=1, unit_type="case",
-                    low_stock_threshold=5, storage_address="",
-                    last_low_stock_alert_at=None,
+                StorageStockItem.objects.create(
+                    tenant=a, market="Chicago", sku_label="Can", quantity_on_hand=1
                 )
             )
         self.check(send.call_args.args[0].envelope().to_emails, self.client_a)

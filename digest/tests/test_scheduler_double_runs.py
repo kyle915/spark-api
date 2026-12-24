@@ -1,7 +1,7 @@
 """The jobs Google may run are harmless when two runs overlap or repeat.
 
-GitHub's schedule stays on as a backup, so sooner or later both start the same
-job together. Each job must then do its work once.
+Google can deliver a start twice, a slow run can meet the next one, and staff
+can start a job by hand while it runs. Each job must then do its work once.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from PIL import Image
 
 from ambassadors.models import AmbassadorEvent, Attendance, PushNotification, Source
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from digest.models import CronRun
 from events.models import Event, EventType, Retailer
 from pilot.models import PosFeedConfig, PosFeedDrop
 from recap_decks import builder
@@ -33,6 +34,7 @@ from scripts.sync_cloud_scheduler import GOOGLE_JOBS, _catalogue
 from timeclock import sheets
 from timeclock.models import ClockLink, ClockSession
 from timeclock.tests.fake_sheets import FakeSheets
+from utils.send_once import send_once
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -113,15 +115,49 @@ def _ai_reply(content: dict) -> dict:
     }
 
 
-@pytest.mark.parametrize("job_id", GOOGLE_JOBS)
-def test_a_run_stands_down_while_another_holds_the_job(job_id):
-    slug = _catalogue()[job_id].slug
-    lock = f"spark:cron:{LOCKS.get(slug, slug)}"
+@contextmanager
+def _another_run_of(slug: str):
+    """A second server is doing this job right now."""
     params = connection.get_connection_params()
     login = {k: params[k] for k in ("host", "port", "user", "password", "dbname") if params.get(k)}
     with psycopg.connect(**login, autocommit=True) as other_run:
-        other_run.execute("SELECT pg_advisory_lock(hashtext(%s))", [lock])
-        assert _fire(job_id) == {"ok": True, "skipped": "locked"}
+        other_run.execute(
+            "SELECT pg_advisory_lock(hashtext(%s))", [f"spark:cron:{LOCKS.get(slug, slug)}"]
+        )
+        yield
+
+
+# check-cron-health has no lock: it writes its one email a day down before it
+# sends it (see test_two_checks_together_send_one_email).
+@pytest.mark.parametrize("job_id", [j for j in GOOGLE_JOBS if j != "check-cron-health"])
+def test_a_run_stands_down_while_another_holds_the_job(job_id):
+    spec = _catalogue()[job_id]
+    with _another_run_of(spec.slug):
+        response = Client().post(spec.build_uri(""), headers={"X-Cron-Secret": "key"})
+    # A message job answers 409, so a start that met another is tried again.
+    assert (response.status_code, response.json()) in (
+        (200, {"ok": True, "skipped": "locked"}),
+        (409, {"ok": False, "skipped": "locked"}),
+    )
+
+
+def test_two_checks_together_send_one_email(monkeypatch):
+    CronRun.objects.create(
+        name="shift-sms", last_run_at=timezone.now() - timedelta(hours=5), last_ok=True
+    )
+    sent: list[str] = []
+    monkeypatch.setattr(
+        "tenants.support._resolve_ignite_recipients", lambda: ["ops@igniteproductions.co"]
+    )
+    monkeypatch.setattr(
+        "utils.mailer.Mailer.send_now",
+        lambda self: sent.append(self.envelope().subject) or True,
+    )
+    monkeypatch.setattr(
+        "digest.management.commands.check_cron_health.send_once", _meet_before(send_once)
+    )
+    assert [answer["ok"] for answer in _fire_together("check-cron-health")] == [True, True]
+    assert sent == ["[Spark] 1 scheduled job is not working"]
 
 
 class TestAutoClockOut(AmbassadorsGraphQLTestCase):
@@ -371,9 +407,29 @@ class TestClockLinksSync:
         assert [a.get("skipped") for a in answers].count("locked") == 1
         assert self._rows() == 1
 
+    def test_a_row_that_was_not_written_is_a_failed_run(self):
+        url = _catalogue()["clock-links-sync"].build_uri("")
+        with mock.patch("timeclock.sheets._write", side_effect=OSError("down")):
+            answer = Client().post(url, headers={"X-Cron-Secret": "key"})
+        assert answer.status_code == 500 and "failed=1" in answer.json()["log"]
+        assert "synced=1" in _fire("clock-links-sync")["log"]
+
     def test_a_second_run_a_minute_later_has_nothing_to_do(self):
         assert "synced=1" in _fire("clock-links-sync")["log"]
         assert "synced=0 failed=0 attempted=0" in _fire("clock-links-sync")["log"]
+        assert self._rows() == 1
+
+
+    def test_the_switch_to_the_ten_minute_job_misses_and_repeats_nothing(self):
+        """While both are on, they start in the same minute. Whichever comes
+        second leaves the clock links to the other, and still does its own work."""
+        with _another_run_of("clock-links"):
+            tick = _fire("shift-ops-tick")
+        assert tick["failed"] == []
+        assert sheets.TAB not in self.book.tabs["sheet123"], "nothing written yet"
+        _fire("shift-ops-tick")
+        assert self._rows() == 1
+        assert "synced=0" in _fire("clock-links-sync")["log"]
         assert self._rows() == 1
 
 

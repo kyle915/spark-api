@@ -25,6 +25,7 @@ from billing import views as billing_views
 from billing.pdf import InvoicePdfError
 from billing.tokens import make_invoice_token
 from digest import cron_views, rollup_cron_views
+from digest.cron_core import mark_checked
 from digest.urls import _heartbeat
 from events import case_drop_proof
 from events import views as event_views
@@ -581,7 +582,8 @@ def test_digest_heartbeat_handles_async_views_and_cron_locks():
     rf = RequestFactory()
     recorded: list[tuple[str, int]] = []
 
-    async def _async_200(_req):
+    async def _async_200(req):
+        mark_checked(req)  # what the key check does for a caller it lets in
         return JsonResponse({"ok": True}, status=200)
 
     async def _async_401(_req):

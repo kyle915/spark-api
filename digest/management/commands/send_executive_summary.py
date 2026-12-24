@@ -10,9 +10,9 @@ recipient gets a separate summary: approved recaps only, by event date, with
 no ambassador names (``build_executive_summary(approved_only=True)``).
 
 One brand's error does not stop the others: the run goes on, then fails with
-the list, so the scheduler tries again. Every copy that went out is written to
-the audit log, and a brand that already has this week's copy is left out of
-the next try. ``--to`` always sends.
+the list, so the scheduler tries again. Every copy is written down before it
+goes (utils.send_once), and a brand that has this week's copy, or may have it,
+is left out of the next try. ``--to`` always sends.
 
 Usage:
     python manage.py send_executive_summary                # last 7 days
@@ -27,8 +27,6 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import close_old_connections
@@ -38,10 +36,9 @@ from digest.envelopes import ExecutiveSummaryMailer
 from digest.exec_services import build_executive_summary
 from digest.services import active_tenants, admin_recipients_for_tenant
 from events.distributor_scope import without_distributor_emails
-from events.live_board import OPS_TZ
 from tenants.models import Tenant, User
-from utils.abuse.models import AuditLogEntry
 from utils.graphql.permissions import _is_admin_access
+from utils.send_once import SENT, NotAccepted, already_sent, ops_week, send_once
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +47,7 @@ SENT_KIND = "executive_summary"
 
 def _sent_key(group: str, days: int) -> str:
     """One group's copy for this week (Monday to Sunday, where we run)."""
-    today = datetime.now(timezone.utc).astimezone(ZoneInfo(OPS_TZ)).date()
-    monday: date = today - timedelta(days=today.weekday())
-    return f"{group}:{monday.isoformat()}:{days}d"
-
-
-def _already_sent(tenant: Tenant, key: str) -> bool:
-    return AuditLogEntry.objects.filter(
-        kind=SENT_KIND, tenant_id=tenant.pk, operation=key, success=True
-    ).exists()
+    return f"{group}:{ops_week().isoformat()}:{days}d"
 
 
 def split_staff_recipients(emails: list[str]) -> tuple[list[str], list[str]]:
@@ -202,10 +191,14 @@ class Command(BaseCommand):
         others = without_distributor_emails(others, tenant.pk)
         # ``--to`` is a person asking for a copy, so it is always sent.
         once_a_week = not to_override
-        if once_a_week and staff and _already_sent(tenant, _sent_key("staff", days)):
+        if once_a_week and staff and already_sent(
+            SENT_KIND, _sent_key("staff", days), tenant_id=tenant.pk
+        ):
             self.stdout.write("    ↳ skip staff copy (already sent this week)")
             staff = []
-        if once_a_week and others and _already_sent(tenant, _sent_key("brand", days)):
+        if once_a_week and others and already_sent(
+            SENT_KIND, _sent_key("brand", days), tenant_id=tenant.pk
+        ):
             self.stdout.write("    ↳ skip brand copy (already sent this week)")
             others = []
 
@@ -268,34 +261,21 @@ class Command(BaseCommand):
         ):
             if not group or group_summary is None:
                 continue
+            mailer = ExecutiveSummaryMailer(
+                summary=group_summary,
+                to_emails=group,
+                include_ba_names=name == "staff",
+            )
             try:
-                self._send(
-                    ExecutiveSummaryMailer(
-                        summary=group_summary,
-                        to_emails=group,
-                        include_ba_names=name == "staff",
-                    ),
-                    tenant,
-                    _sent_key(name, days) if once_a_week else None,
-                )
+                if once_a_week:
+                    result = send_once(
+                        SENT_KIND, _sent_key(name, days), mailer.send_now, tenant_id=tenant.pk
+                    )
+                    self.sent += result == SENT
+                elif mailer.send_now() is False:
+                    raise NotAccepted("the mail service did not accept the email")
+                else:
+                    self.sent += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append(self._error(tenant, f"{name} copy", exc))
-            else:
-                self.sent += 1
         return errors
-
-    def _send(self, mailer: ExecutiveSummaryMailer, tenant: Tenant, key: str | None) -> None:
-        """Send one copy. It is written down first and taken back if it did
-        not go out, so a run cut off half way cannot email a brand twice."""
-        entry = (
-            AuditLogEntry.objects.create(kind=SENT_KIND, tenant_id=tenant.pk, operation=key)
-            if key
-            else None
-        )
-        try:
-            if mailer.send_now() is False:
-                raise CommandError("the mail service did not accept the email")
-        except Exception:
-            if entry is not None:
-                AuditLogEntry.objects.filter(pk=entry.pk).update(success=False)
-            raise

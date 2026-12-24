@@ -201,7 +201,6 @@ class TalentReadinessMutations:
             from academy.readiness import public_training_url_for_code
             from ambassadors.models import Ambassador
             from documents.management.commands.send_document_expiry_reminders import (
-                _ba_onboarding_url,
                 _send_expiry_email,
                 _send_expiry_sms,
                 where_to_finish,
@@ -253,8 +252,6 @@ class TalentReadinessMutations:
                 if hub_code:
                     training_url = public_training_url_for_code(str(hub_code))
 
-            onboarding_url = _ba_onboarding_url()
-
             sent_count = 0
             skipped_count = invalid_count + overflow_count
             audit_rows: list[AuditLogEntry] = []
@@ -287,7 +284,7 @@ class TalentReadinessMutations:
                         and not rd.missing_wingspan
                         and (rd.missing_brand_cert or rd.missing_docs)
                     )
-                    else onboarding_url
+                    else ""
                 )
                 extra_training = (
                     f"\nBrand readiness hub: {training_url}"

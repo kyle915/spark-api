@@ -30,7 +30,7 @@ def public_part(answer) -> dict:
     """Counts and yes or no, one level down at most, and the list of brand ids."""
     if not isinstance(answer, dict):
         return {}
-    kept = {}
+    kept: dict = {}
     for key, value in answer.items():
         if not isinstance(key, str) or not _KEY.fullmatch(key):
             continue
@@ -46,6 +46,8 @@ def public_part(answer) -> dict:
             kept[key] = [v for v in value if isinstance(v, int)]
         elif isinstance(value, list):
             kept[key] = len(value)
+    if answer.get("skipped") == "locked":
+        kept["locked"] = True
     return kept
 
 

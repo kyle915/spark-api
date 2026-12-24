@@ -113,7 +113,7 @@ class TestSendUpcomingAmbassadorEventReminders(BaseReminderTestCase):
         assert kwargs["scheduled_time"] == datetime(2026, 3, 18, 19, 30)
         assert kwargs["args"] == [ambassador_job.id, "2026-03-18T19:30:00+00:00"]
 
-    @patch("jobs.tasks.AmbassadorEventReminderMailer.send")
+    @patch("jobs.tasks.AmbassadorEventReminderMailer.send_now")
     @patch("jobs.tasks.timezone.now")
     def test_sends_24h_reminder_when_trigger_matches(self, mock_now, mock_send):
         trigger_at = datetime(2026, 3, 18, 19, 0, tzinfo=dt_timezone.utc)
@@ -129,7 +129,7 @@ class TestSendUpcomingAmbassadorEventReminders(BaseReminderTestCase):
         ambassador_job.refresh_from_db()
         assert ambassador_job.reminder_sent_at == trigger_at
 
-    @patch("jobs.tasks.AmbassadorEventReminderMailer.send")
+    @patch("jobs.tasks.AmbassadorEventReminderMailer.send_now")
     def test_skips_stale_24h_reminder_after_event_time_changes(self, mock_send):
         ambassador_job = self._build_ambassador_job(
             event_start_time=datetime(2026, 3, 19, 19, 0, tzinfo=dt_timezone.utc)
@@ -231,7 +231,7 @@ class TestSendUpcomingAmbassadorEvent3HoursReminders(BaseReminderTestCase):
         assert kwargs["scheduled_time"] == datetime(2026, 4, 6, 16, 10)
         assert kwargs["args"] == [ambassador_job.id, "2026-04-06T16:10:00+00:00"]
 
-    @patch("jobs.tasks.AmbassadorEventReminder3HoursMailer.send")
+    @patch("jobs.tasks.AmbassadorEventReminder3HoursMailer.send_now")
     @patch("jobs.tasks.timezone.now")
     def test_sends_3h_reminder_when_trigger_matches(self, mock_now, mock_send):
         trigger_at = datetime(2026, 3, 18, 16, 0, tzinfo=dt_timezone.utc)
@@ -247,7 +247,7 @@ class TestSendUpcomingAmbassadorEvent3HoursReminders(BaseReminderTestCase):
         ambassador_job.refresh_from_db()
         assert ambassador_job.reminder_3h_sent_at == trigger_at
 
-    @patch("jobs.tasks.AmbassadorEventReminder3HoursMailer.send")
+    @patch("jobs.tasks.AmbassadorEventReminder3HoursMailer.send_now")
     def test_skips_stale_3h_reminder_after_event_time_changes(self, mock_send):
         ambassador_job = self._build_ambassador_job(
             event_start_time=datetime(2026, 3, 18, 19, 0, tzinfo=dt_timezone.utc)

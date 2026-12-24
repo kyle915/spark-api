@@ -17,6 +17,8 @@ pre-shift text, a real clock-in for the recap texts — so a walk-up who
 clocked in from a link gets the recap reminders even though nobody booked
 them. The brand, and therefore the link, comes from the event.
 
+A shift that moves to a later time gets a new pre-shift text.
+
 Nothing is sent unless ``SHIFT_SMS_ENABLED`` is on and Quo is configured;
 ``dry_run`` reports who would be texted, and what, without sending or
 recording anything. Every send is reserved in ``ShiftSms`` first, so
@@ -24,9 +26,10 @@ overlapping cron runs cannot double-text.
 
 A send that fails for a reason that looks temporary (Quo unreachable, a 5xx
 or a 429) is tried again on a later run, up to ``MAX_SEND_ATTEMPTS`` in all,
-and only while the text is still due. Anything else — a 4xx such as a
-rejected number or no credits, or a timeout where Quo may already have taken
-the message — is final.
+and only while the text is still due. After a 5xx the person may have the text
+all the same, so a later run first looks for it in Quo. Anything else — a 4xx
+such as a rejected number or no credits, or a timeout where Quo may already
+have taken the message — is final, and staff are told.
 """
 
 from __future__ import annotations
@@ -62,7 +65,10 @@ RECAP_GRACE = timedelta(minutes=30)
 RECAP_DUE_MAX_AGE = timedelta(hours=12)
 RECAP_MORNING_MAX_AGE = timedelta(hours=48)
 MORNING_HOURS = range(9, 18)
-# Only used to decide "is it morning there" when an event has no time zone.
+# With TEXT_QUIET_HOURS_ENABLED: 8 AM to 9 PM where the shift is.
+TEXT_HOURS = range(8, 21)
+# Only used to decide "is it morning there" when an event has neither a time
+# zone nor a state.
 _FALLBACK_TZ = "America/Chicago"
 
 _OPT_OUT = "Reply STOP to opt out."
@@ -71,6 +77,9 @@ _USER_AGENT = "shift-texts/1.0"
 
 # First try plus retries, for one (kind, ambassador, event).
 MAX_SEND_ATTEMPTS = 3
+# How long after the first try the second and third may go, so that a short
+# outage does not use them all up. A run can start a little early or late.
+RETRY_AFTER = (timedelta(minutes=9), timedelta(minutes=39))
 
 
 class QuoSendError(RuntimeError):
@@ -100,6 +109,19 @@ def is_transient_send_error(exc: BaseException) -> bool:
         # URLError — nothing was sent. A connect timeout is the exception.
         return not isinstance(exc.reason, TimeoutError)
     return False
+
+
+def text_may_have_gone_out(exc: BaseException) -> bool:
+    """True when Quo was given the text and never answered, or answered with a
+    server error, so the person may have it. False when Quo said no, or was
+    never reached.
+
+    Shift texts are tried again after a server error all the same
+    (``is_transient_send_error``), once ``quo_has_text`` says it is not there."""
+    if isinstance(exc, (QuoSendError, urllib.error.HTTPError)):
+        status = exc.status if isinstance(exc, QuoSendError) else exc.code
+        return status is not None and status >= 500
+    return not is_transient_send_error(exc)
 
 
 def normalize_us_phone(raw: str | None) -> str | None:
@@ -241,6 +263,29 @@ def quo_says_opted_out(to: str) -> bool:
     return opted_out_in_replies(data.get("data") or [])
 
 
+def quo_has_text(to: str, body: str, since) -> bool:
+    """Did we already send ``to`` this exact text? Quo sometimes takes a text and
+    still answers with a server error. Raises when Quo can't be read."""
+    from django.utils.dateparse import parse_datetime
+
+    data = _quo_get(
+        "/v1/messages",
+        [("phoneNumberId", _from_number_id()), ("participants", to), ("maxResults", "100")],
+    )
+    # Their clock and ours differ a little.
+    since = since - timedelta(minutes=2)
+    for message in data.get("data") or []:
+        sent = parse_datetime(str(message.get("createdAt") or ""))
+        if (
+            message.get("direction") == "outgoing"
+            and (message.get("text") or "").strip() == body.strip()
+            and sent is not None
+            and sent >= since
+        ):
+            return True
+    return False
+
+
 def is_opt_out_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     return isinstance(exc, QuoSendError) and ("opted out" in text or "0201400" in text)
@@ -286,6 +331,27 @@ def _event_zone(event) -> ZoneInfo | None:
     from utils.tz import resolve_zoneinfo
 
     return resolve_zoneinfo(getattr(event, "timezone", None))
+
+
+def _day_or_night_zone(event) -> ZoneInfo:
+    """The zone that says whether it is day or night at the event.
+
+    A walk-in shift has a state and no time zone. Its state's main zone is
+    close enough to keep a text out of the night, but not to print an hour:
+    ``message_for`` asks ``_event_zone``.
+    """
+    from utils.tz import iana_for_us_state
+
+    state = getattr(getattr(event, "state", None), "code", None)
+    return _event_zone(event) or ZoneInfo(iana_for_us_state(state) or _FALLBACK_TZ)
+
+
+def quiet_now(event, now) -> bool:
+    """9 PM to 8 AM where the event is: a message that can wait should.
+    Never, unless TEXT_QUIET_HOURS_ENABLED."""
+    if not getattr(settings, "TEXT_QUIET_HOURS_ENABLED", False):
+        return False
+    return now.astimezone(_day_or_night_zone(event)).hour not in TEXT_HOURS
 
 
 def _clock(dt, zone: ZoneInfo) -> str:
@@ -711,7 +777,7 @@ def _recap_candidates(now):
     ambassador_ids = {ambassador_id for ambassador_id, _ in pairs}
     events = {
         e.id: e
-        for e in Event.objects.select_related("tenant", "timezone").filter(
+        for e in Event.objects.select_related("tenant", "timezone", "state").filter(
             id__in=event_ids
         )
     }
@@ -768,14 +834,17 @@ def _recap_candidates(now):
         ):
             continue
         age = now - finished
-        if age <= RECAP_DUE_MAX_AGE:
+        zone = _day_or_night_zone(event)
+        local_now = now.astimezone(zone)
+        next_day = local_now.date() > finished.astimezone(zone).date()
+        # With quiet hours, a shift that ended late gets the morning text only.
+        too_late = quiet_now(event, now) or (
+            next_day and getattr(settings, "TEXT_QUIET_HOURS_ENABLED", False)
+        )
+        if age <= RECAP_DUE_MAX_AGE and not too_late:
             kind = ShiftSms.KIND_RECAP_DUE
         elif age <= RECAP_MORNING_MAX_AGE:
-            zone = _event_zone(event) or ZoneInfo(_FALLBACK_TZ)
-            local_now = now.astimezone(zone)
-            if local_now.hour not in MORNING_HOURS:
-                continue
-            if local_now.date() <= finished.astimezone(zone).date():
+            if local_now.hour not in MORNING_HOURS or not next_day:
                 continue
             kind = ShiftSms.KIND_RECAP_MORNING
         else:
@@ -788,7 +857,14 @@ def _recap_candidates(now):
         yield kind, ambassador, event
 
 
-def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None) -> dict:
+def send_shift_sms(
+    *,
+    now=None,
+    dry_run: bool = False,
+    send=None,
+    opted_out=None,
+    has_text=None,
+) -> dict:
     """Send every shift text that is due. Returns counts and, for a dry run,
     one line per text that would go out (first name and last four digits
     only — the log is read by people)."""
@@ -799,6 +875,7 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
     now = now or timezone.now()
     send = send or send_quo_sms
     opted_out = opted_out or quo_says_opted_out
+    has_text = has_text or quo_has_text
     counts = {
         "sent": 0,
         "would_send": 0,
@@ -811,6 +888,8 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
         "failed": 0,
         # Of ``failed``: temporary failures a later run will try again.
         "will_retry": 0,
+        # Failed a few minutes ago, so not tried again yet.
+        "waiting_to_retry": 0,
     }
     preview: list[str] = []
     live = sms_configured()
@@ -854,6 +933,7 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
         opt_out_cache: dict[str, bool] = {}
         opt_out_failed_phones: set[str] = set()
         recorded_opt_out_ids: set[int] = set()
+        given_up = 0
 
         for kind, ambassador, event in candidates:
             key = (kind, ambassador.id, event.id)
@@ -867,8 +947,25 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
                 and existing.attempts < MAX_SEND_ATTEMPTS
                 else None
             )
-            if existing is not None and retry_row is None:
+            # A shift that moved later gets a new reminder: the text we sent was
+            # for the old time. One row holds both, so it starts over.
+            moved_row = (
+                existing
+                if existing is not None
+                and kind == ShiftSms.KIND_PRE_SHIFT
+                and existing.created_at < event.start_time - PRE_SHIFT_LEAD
+                else None
+            )
+            if moved_row is not None:
+                retry_row = None
+            elif existing is not None and retry_row is None:
                 counts["already_sent"] += 1
+                continue
+            if (
+                retry_row is not None
+                and now - retry_row.created_at < RETRY_AFTER[retry_row.attempts - 1]
+            ):
+                counts["waiting_to_retry"] += 1
                 continue
             if (
                 getattr(ambassador, "sms_opt_out", False)
@@ -930,6 +1027,27 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
                 continue
 
             if retry_row is not None:
+                # The first try may have arrived although Quo said it failed.
+                try:
+                    arrived = has_text(to, retry_row.body, retry_row.created_at)
+                except Exception:  # noqa: BLE001 — hold the text, try next run
+                    logger.warning(
+                        "shift sms: could not look for an earlier text for event=%s",
+                        event.id,
+                        exc_info=True,
+                    )
+                    counts["held_opt_out_unknown"] += 1
+                    continue
+                if arrived:
+                    ShiftSms.objects.filter(
+                        id=retry_row.id, status=ShiftSms.STATUS_RETRY
+                    ).update(
+                        status=ShiftSms.STATUS_SENT, error="", sent_at=retry_row.created_at
+                    )
+                    counts["already_sent"] += 1
+                    continue
+
+            if retry_row is not None:
                 # Claim the retry atomically: the row goes back to pending with
                 # one more attempt counted, and only if no other run got there
                 # first — so an overlapping run cannot send it a second time.
@@ -950,6 +1068,25 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
                 attempts = retry_row.attempts + 1
                 row.status = ShiftSms.STATUS_PENDING
                 row.attempts = attempts
+            elif moved_row is not None:
+                claimed = ShiftSms.objects.filter(
+                    id=moved_row.id, created_at=moved_row.created_at
+                ).update(
+                    status=ShiftSms.STATUS_PENDING,
+                    attempts=1,
+                    created_at=now,
+                    sent_at=None,
+                    provider_id="",
+                    error="",
+                    to_number=to,
+                    body=body,
+                )
+                if not claimed:
+                    counts["already_sent"] += 1
+                    continue
+                row = moved_row
+                attempts = row.attempts = 1
+                row.created_at = now
             else:
                 try:
                     row = ShiftSms.objects.create(
@@ -995,6 +1132,8 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
                 counts["failed"] += 1
                 if will_retry:
                     counts["will_retry"] += 1
+                elif not is_opt_out_error(exc):
+                    given_up += 1
                 continue
             ShiftSms.objects.filter(id=row.id).update(
                 status=ShiftSms.STATUS_SENT,
@@ -1005,4 +1144,10 @@ def send_shift_sms(*, now=None, dry_run: bool = False, send=None, opted_out=None
             row.status = ShiftSms.STATUS_SENT
             counts["sent"] += 1
 
+        if given_up:
+            # Staff get this one by email (utils.error_monitor).
+            logger.error(
+                "%s shift text(s) could not be sent and will not be tried again.",
+                given_up,
+            )
     return {**counts, "enabled": live, "preview": preview}

@@ -38,6 +38,7 @@ from recaps.recap_sheet_export import (
     _tab_titles,
     _tenant_recaps,
     _values_by_field_name,
+    replace_values,
 )
 from utils.graphql.ba_privacy import short_ba_name
 from utils.sheets_mirror import _service, extract_sheet_id
@@ -586,10 +587,7 @@ def write_girlbeer_summary(tenant, *, tab: str = DEFAULT_SUMMARY_TAB,
             except Exception:  # pragma: no cover - no merges present
                 pass
 
-        # Clear values, wipe stale formatting, write fresh values, re-format.
-        svc.spreadsheets().values().clear(
-            spreadsheetId=sheet_id, range=f"'{actual}'!A:ZZ"
-        ).execute()
+        # Wipe stale formatting, write fresh values, re-format.
         if gid is not None:
             svc.spreadsheets().batchUpdate(
                 spreadsheetId=sheet_id,
@@ -598,10 +596,7 @@ def write_girlbeer_summary(tenant, *, tab: str = DEFAULT_SUMMARY_TAB,
                                     "fields": "userEnteredFormat"}}
                 ]},
             ).execute()
-        svc.spreadsheets().values().update(
-            spreadsheetId=sheet_id, range=f"'{actual}'!A1",
-            valueInputOption="USER_ENTERED", body={"values": grid},
-        ).execute()
+        replace_values(svc, sheet_id, actual, grid)
 
         formatted = False
         try:

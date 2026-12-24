@@ -129,6 +129,8 @@ class Command(BaseCommand):
             return
         result = sheets.sync_dirty(link=link)
         self._say(f"synced={result['synced']} failed={result['failed']} attempted={result['attempted']}")
+        if result["failed"]:
+            raise CommandError(f"{result['failed']} rows were not written; the next sync tries again.")
 
     def _read_sheet(self, opts) -> None:
         link = self._link(opts)

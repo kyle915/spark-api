@@ -191,20 +191,18 @@ def test_shift_ops_tick_guards_secret_and_records_step_heartbeats():
     assert asyncio.run(ShiftOpsTickView.as_view()(unauth)).status_code == 401
 
     authed = rf.post(
-        "/internal/cron/shift-ops-tick?dry_run=true",
+        "/internal/cron/shift-ops-tick",
         HTTP_X_CRON_SECRET="test-cron-secret-xyz",
     )
     resp = asyncio.run(ShiftOpsTickView.as_view()(authed))
     assert resp.status_code == 200
     recorded = set(CronRun.objects.values_list("name", flat=True))
-    assert {
-        "activation-reminders",
+    # The steps that could only reach the retired phone app are gone.
+    assert recorded == {
         "ambassador-job-reminders",
         "send-open-shift-alerts",
-        "pre-shift-checklists",
         "shift-sms",
         "send-event-confirmations",
-        "no-show-alerts",
         "noshow-cascade",
         "clock-links",
-    }.issubset(recorded)
+    }

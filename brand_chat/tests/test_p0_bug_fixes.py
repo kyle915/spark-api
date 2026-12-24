@@ -483,7 +483,7 @@ def test_saved_views_forwards_filters_and_handles_retailer_pos_surface():
 
 def test_cloud_scheduler_includes_refresh_product_knowledge_and_sales_assist():
     by_id = {spec.job_id: spec for spec in sync_cloud_scheduler.SCHEDULED_JOBS}
-    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 54
+    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 48
 
     rpk = by_id["refresh-product-knowledge"]
     assert rpk.slug == "refresh-product-knowledge"
@@ -506,7 +506,9 @@ def test_cloud_scheduler_includes_refresh_product_knowledge_and_sales_assist():
         "check-pilot-lifecycle",
     ):
         assert new_cron in by_id
-        assert new_cron in EXPECTED_MAX_HOURS
+        # The owner keeps these off, so the health check does not expect them.
+        assert new_cron in sync_cloud_scheduler.LEFT_ON_GITHUB
+        assert new_cron not in EXPECTED_MAX_HOURS
 
 
 # ─── 6. utils.ai_telemetry fail-open without DB ────────────────────

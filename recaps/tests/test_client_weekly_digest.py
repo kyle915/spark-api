@@ -32,6 +32,7 @@ from unittest import mock
 
 import pytest
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.utils import timezone
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
@@ -242,7 +243,7 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         ), mock.patch.object(
             cmd_mod.ClientWeeklyDigestMailer, "__init__", _spy_init
         ), mock.patch.object(
-            cmd_mod.ClientWeeklyDigestMailer, "send", autospec=True
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_client_weekly_digest")
 
@@ -278,7 +279,7 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         with mock.patch.object(
             cmd_mod.timezone, "now", return_value=_FAKE_NOW
         ), mock.patch.object(
-            cmd_mod.ClientWeeklyDigestMailer, "send", autospec=True
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_client_weekly_digest", "--dry-run")
         assert mock_send.call_count == 0
@@ -292,7 +293,7 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         with mock.patch.object(
             cmd_mod.timezone, "now", return_value=_FAKE_NOW
         ), mock.patch.object(
-            cmd_mod.ClientWeeklyDigestMailer, "send", autospec=True
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_client_weekly_digest")
         assert mock_send.call_count == 0  # quiet -> skipped
@@ -300,10 +301,53 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         with mock.patch.object(
             cmd_mod.timezone, "now", return_value=_FAKE_NOW
         ), mock.patch.object(
-            cmd_mod.ClientWeeklyDigestMailer, "send", autospec=True
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_client_weekly_digest", "--force")
         assert mock_send.call_count == 1  # forced -> sent
+
+    # -- command: once per brand per week --------------------------------
+
+    def _run(self, *args, answer=True, now=_FAKE_NOW):
+        """Run the command; return the brand of each email handed over."""
+        handed_over = []
+
+        def _send_now(mailer):
+            handed_over.append(mailer.tenant_name)
+            return answer
+
+        with mock.patch.object(
+            cmd_mod.timezone, "now", return_value=now
+        ), mock.patch.object(
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", _send_now
+        ):
+            call_command("send_client_weekly_digest", *args)
+        return handed_over
+
+    def test_a_second_run_in_the_same_week_sends_nothing(self):
+        assert self._run() == ["Girl Beer"]
+        assert self._run() == []
+        assert self._run("--force", f"--tenant={self.enabled_tenant.id}") == []
+        # A quiet week's brand was never sent, so --force still reaches it.
+        assert self._run("--force") == ["Sleepy Brand"]
+        # The next week is a new digest.
+        assert self._run("--force", now=_ahead(7)) == ["Girl Beer", "Sleepy Brand"]
+
+    def test_a_catch_up_run_for_a_monday_is_that_weeks_digest(self):
+        assert self._run("--as-of=2026-06-15", now=_ahead(3)) == ["Girl Beer"]
+        assert self._run(now=_ahead(3)) == []
+
+    def test_a_refused_digest_is_sent_by_the_next_run(self):
+        with pytest.raises(CommandError, match=str(self.enabled_tenant.id)):
+            self._run(answer=False)
+        assert self._run() == ["Girl Beer"]
+
+    def test_one_address_on_request_always_gets_its_copy(self):
+        one = ("--only-email=ops@girlbeer.com", f"--tenant={self.enabled_tenant.id}")
+        assert self._run(*one) == ["Girl Beer"]
+        # That copy is not this week's digest: everyone else still gets theirs.
+        assert self._run() == ["Girl Beer"]
+        assert self._run(*one) == ["Girl Beer"]
 
     def test_no_enabled_tenants_sends_nothing(self):
         for t in (
@@ -316,7 +360,7 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         with mock.patch.object(
             cmd_mod.timezone, "now", return_value=_FAKE_NOW
         ), mock.patch.object(
-            cmd_mod.ClientWeeklyDigestMailer, "send", autospec=True
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_client_weekly_digest")
         assert mock_send.call_count == 0
@@ -330,7 +374,7 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         with mock.patch.object(
             cmd_mod.timezone, "now", return_value=_FAKE_NOW
         ), mock.patch.object(
-            cmd_mod.ClientWeeklyDigestMailer, "send", autospec=True
+            cmd_mod.ClientWeeklyDigestMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_client_weekly_digest")
         assert mock_send.call_count == 0

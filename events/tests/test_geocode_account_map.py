@@ -13,7 +13,7 @@ from io import StringIO
 from unittest import mock
 
 import pytest
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.utils import timezone
 
 from events import models as em
@@ -162,11 +162,13 @@ class TestGeocodeAccountMap(EventsGraphQLTestCase):
     def test_no_key_stops_the_run_and_stores_nothing(self):
         self._request(TEMPE)
         self._request(PHOENIX)
-        with mock.patch(LOOKUP, return_value=("no_key", None, "no key")) as lookup:
-            out = self._run(apply=True)
+        with (
+            mock.patch(LOOKUP, return_value=("no_key", None, "no key")) as lookup,
+            pytest.raises(CommandError, match="no Google key"),
+        ):
+            self._run(apply=True)
         assert lookup.call_count == 1
         assert em.RequestMapPoint.objects.count() == 0
-        assert "stopped: no Google key" in out
 
     def test_cron_endpoint_needs_the_secret_and_is_dry_unless_execute(self):
         from django.test import Client, override_settings

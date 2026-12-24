@@ -6,7 +6,11 @@ and the ERROR-level logger.exception paged via ErrorEventLogHandler
 (2026-09-07).
 """
 
+import pytest
+
 from tenants.management.commands.audit_tenant_onboarding import Command
+
+pytestmark = pytest.mark.django_db
 
 
 def test_alert_sends_via_resend_mailer(monkeypatch):
@@ -14,7 +18,7 @@ def test_alert_sends_via_resend_mailer(monkeypatch):
 
     monkeypatch.setattr(
         "tenants.support._resolve_ignite_recipients",
-        lambda: ["ops@igniteproductions.co"],
+        lambda: ["ops@igniteproductions.co", "someone@a-client.example"],
     )
 
     def fake_send_now(self):
@@ -22,6 +26,7 @@ def test_alert_sends_via_resend_mailer(monkeypatch):
         sent["subject"] = env.subject
         sent["to"] = list(env.to_emails)
         sent["html"] = env.html
+        return True
 
     monkeypatch.setattr("utils.mailer.Mailer.send_now", fake_send_now)
 
@@ -32,7 +37,7 @@ def test_alert_sends_via_resend_mailer(monkeypatch):
     assert ok is True
     assert "2 tenant(s) with seed gaps" in sent["subject"]
     assert "1 cross-tenant recap file(s)" in sent["subject"]
-    assert sent["to"] == ["ops@igniteproductions.co"]
+    assert sent["to"] == ["ops@igniteproductions.co"]  # staff only
     assert "gap line" in sent["html"]
 
 
@@ -63,3 +68,23 @@ def test_alert_soft_fails_without_raising(monkeypatch):
     cmd = Command()
     cmd._report = ["report"]
     assert cmd._send_alert(1, 0) is False
+
+
+def test_alert_goes_out_once_a_week(monkeypatch):
+    monkeypatch.setattr(
+        "tenants.support._resolve_ignite_recipients",
+        lambda: ["ops@igniteproductions.co"],
+    )
+    cmd = Command()
+    cmd._report = ["report"]
+
+    def send(answer):
+        calls = []
+        monkeypatch.setattr(
+            "utils.mailer.Mailer.send_now", lambda self: (calls.append(1), answer)[1]
+        )
+        return cmd._send_alert(1, 0), len(calls)
+
+    assert send(False) == (False, 1)  # refused, so the next run tries again
+    assert send(True) == (True, 1)
+    assert send(True) == (False, 0)

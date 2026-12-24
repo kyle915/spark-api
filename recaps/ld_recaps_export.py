@@ -41,6 +41,7 @@ from recaps.recap_sheet_export import (
     _store_location,
     _tab_titles,
     _values_by_field_name,
+    replace_values,
 )
 from recaps.models import CustomRecap
 from utils.sheets_mirror import _col_letter, _service, extract_sheet_id
@@ -198,15 +199,7 @@ def write_ld_recaps(
             ).execute()
             actual = tab.strip()
 
-        svc.spreadsheets().values().clear(
-            spreadsheetId=sheet_id, range=f"'{actual}'!A:ZZ"
-        ).execute()
-        svc.spreadsheets().values().update(
-            spreadsheetId=sheet_id,
-            range=f"'{actual}'!A1",
-            valueInputOption="USER_ENTERED",
-            body={"values": grid},
-        ).execute()
+        replace_values(svc, sheet_id, actual, grid)
 
         formatted = False
         try:

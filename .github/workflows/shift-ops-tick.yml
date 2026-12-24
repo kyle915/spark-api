@@ -3,16 +3,13 @@ name: Shift ops tick
 # Consolidated 10-minute shift operations tick (`POST /internal/cron/shift-ops-tick`).
 #
 # Runs all lightweight, idempotent 10–15 minute shift reminder & alert sweeps
-# sequentially on one warm Cloud Run worker instead of spawning 8–9 concurrent
+# sequentially on one warm Cloud Run worker instead of spawning concurrent
 # GitHub Actions workflows that collide on :00 / :10 / :15 / :30:
-#   - activation-reminders
 #   - ambassador-job-reminders
-#   - send-open-shift-alerts
-#   - pre-shift-checklists
 #   - shift-sms
 #   - send-event-confirmations
-#   - no-show-alerts
 #   - noshow-cascade
+#   - send-open-shift-alerts
 #   - clock-links (action=sync&apply=true)
 #
 # Each sub-step still stamps its individual `digest.CronRun` heartbeat so

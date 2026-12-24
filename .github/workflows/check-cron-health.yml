@@ -2,13 +2,10 @@ name: check-cron-health
 
 # Cron staleness watchdog: reads the digest.CronRun heartbeats and emails
 # the Ignite team when a recurring job has gone overdue or is erroring.
-# Every 6 hours + manual dispatch. The proactive alarm on top of the
-# passive System Health page.
+# The proactive alarm on top of the passive System Health page.
 
 on:
-  # Schedule paused on main (0594cef7) — triggered via manual dispatch / Cloud Scheduler.
-  # schedule:
-  #   - cron: "20 */6 * * *"
+  # Google Cloud Scheduler starts this (GOOGLE_JOBS in scripts/sync_cloud_scheduler.py).
   workflow_dispatch:
     inputs:
       dry_run:

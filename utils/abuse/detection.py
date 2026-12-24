@@ -223,7 +223,10 @@ def render_report_html(findings: list[Finding], window_hours: int) -> str:
 
 
 def send_report(findings: list[Finding], window_hours: int) -> int:
+    """Email the team about each account once a day. Returns how many people it
+    went to now."""
     from utils.mailer import Envelope, Mailer
+    from utils.send_once import SENT, claim, ops_day, send_claimed
 
     recipients = list(getattr(settings, "ABUSE_ALERT_EMAILS", []) or [])
     recipients = [r for r in recipients if r.lower().endswith("@igniteproductions.co")]
@@ -239,8 +242,13 @@ def send_report(findings: list[Finding], window_hours: int) -> int:
                 to_emails=recipients,
             )
 
-    _UsageWatchMailer().send_now()
-    return len(recipients)
+    today = f"{ops_day().isoformat()}:{window_hours}h"
+    keys = [f"{today}:{f.scope}:{f.user_id or f.tenant_id}" for f in findings]
+    new = [entry for key in keys if (entry := claim("usage_watch", key))]
+    if not new:
+        return 0
+    outcome = send_claimed(new, _UsageWatchMailer().send_now)
+    return len(recipients) if outcome == SENT else 0
 
 
 def prune_counters(now: datetime | None = None, keep_hours: int = 48) -> int:

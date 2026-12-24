@@ -128,8 +128,26 @@ def record_cron_run(name: str, *, status: int, detail: str = "") -> None:
                 last_run_at=timezone.now(),
                 last_status=status,
                 last_ok=200 <= status < 400,
-                last_detail=(detail or "")[:2000],
                 run_count=F("run_count") + 1,
+                # Without news, keep what the job noted (remember_next_brand).
+                **({"last_detail": detail[:2000]} if detail else {}),
             )
     except Exception:  # noqa: BLE001 — heartbeat must never break a cron
         pass
+
+
+_NEXT_BRAND = "next brand: "
+
+
+def from_next_brand(job: str, brand_ids: list[int]) -> list[int]:
+    """``brand_ids`` in order, but starting where the last run of ``job`` ran
+    out of time, so the last brands get their turn too."""
+    note = CronRun.objects.filter(name=job).values_list("last_detail", flat=True).first() or ""
+    first = int(note.removeprefix(_NEXT_BRAND)) if note.startswith(_NEXT_BRAND) else 0
+    return sorted(brand_ids, key=lambda i: (i < first, i))
+
+
+def remember_next_brand(job: str, brand_id: int) -> None:
+    CronRun.objects.update_or_create(
+        name=job, defaults={"last_detail": f"{_NEXT_BRAND}{brand_id}"}
+    )

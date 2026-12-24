@@ -19,18 +19,21 @@ from __future__ import annotations
 import time
 from datetime import date, timedelta
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 # Days back from today for the 7d / 30d / 90d / 6-month ranges, plus the
 # year to date. The page sends inclusive dates ending today.
 RANGE_DAYS = (7, 30, 90, 182)
 
 # One range can make up to three model calls (themes, other brands, what
-# sells where). The run is called over HTTP and Cloud Run cuts a request at
-# 300 s, so a range is only started with at least this long left; checking
-# only "past the deadline" let the last range start with seconds to spare and
-# run the request into a 504.
+# sells where). The run is called over HTTP, and Google Cloud Scheduler gives
+# up on it after 600 s, so a range is only started with at least this long
+# left; checking only "past the deadline" let the last range start with
+# seconds to spare and run the request into a 504.
 RANGE_HEADROOM_SECONDS = 60
+# Every new summary costs a few cents, so a busy day is spread over its runs.
+MAX_BUILDS = 5
+JOB = "prebuild-feedback-themes"
 # The tags of corrected recaps come first and may take this much of the budget.
 TAGS_SECONDS = 45
 
@@ -49,13 +52,14 @@ class Command(BaseCommand):
         parser.add_argument("--days", type=int, default=120,
                             help="Only brands with an approved recap this recently.")
         parser.add_argument(
-            "--max-seconds", type=int, default=150,
+            "--max-seconds", type=int, default=400,
             help="Stop starting new ranges once fewer than "
                  f"{RANGE_HEADROOM_SECONDS}s of this budget are left.",
         )
         parser.add_argument("--dry-run", action="store_true")
 
     def handle(self, *args, **opts):
+        from digest.models import from_next_brand, remember_next_brand
         from events.live_board import _ops_today
         from recaps.comment_insights import get_competitor_mentions, get_product_regions
         from recaps.feedback_themes import (
@@ -95,14 +99,20 @@ class Command(BaseCommand):
                 CustomRecap.objects.filter(approved=True, created_at__date__gte=since)
                 .values_list("event__tenant_id", flat=True)
             )
-            tenant_ids = sorted(i for i in ids if i)
+            tenant_ids = from_next_brand(JOB, [i for i in ids if i])
 
-        built = fresh = thin = failed = 0
+        built = fresh = thin = failed = broken = 0
         for tenant_id in tenant_ids:
             for start, end in ranges_for(today):
-                if deadline - time.monotonic() < RANGE_HEADROOM_SECONDS:
-                    self.stdout.write("time limit reached; the rest waits for the next run")
-                    self._summary(built, fresh, thin, failed)
+                out_of_time = deadline - time.monotonic() < RANGE_HEADROOM_SECONDS
+                if out_of_time or (built + failed >= MAX_BUILDS and not opts["dry_run"]):
+                    limit = "time limit" if out_of_time else "limit of new summaries"
+                    self.stdout.write(f"{limit} reached; the rest waits for the next run")
+                    if not opts["tenant"] and not opts["dry_run"]:
+                        # Never the same start twice: one slow brand would hold up the rest.
+                        at = tenant_ids.index(tenant_id) or 1
+                        remember_next_brand(JOB, tenant_ids[at % len(tenant_ids)])
+                    self._summary(built, fresh, thin, failed, broken)
                     return
                 comments, _cut = gather_comments(tenant_id, start, end)
                 if len(comments) < MIN_COMMENTS:
@@ -116,6 +126,7 @@ class Command(BaseCommand):
                         try:
                             build(tenant_id, start, end)
                         except Exception:  # noqa: BLE001 — one card must not stop the run
+                            broken += 1
                             self.stderr.write(
                                 f"{build.__name__} failed for tenant {tenant_id} {start} → {end}"
                             )
@@ -137,10 +148,14 @@ class Command(BaseCommand):
                     self.stdout.write(
                         f"not built tenant {tenant_id} {start} → {end}: {result['status']}"
                     )
-        self._summary(built, fresh, thin, failed)
+        self._summary(built, fresh, thin, failed, broken)
 
-    def _summary(self, built, fresh, thin, failed):
+    def _summary(self, built, fresh, thin, failed, broken):
+        from utils.ai_telemetry import ai_failed_the_run
+
         self.stdout.write(
             f"feedback themes: built {built}, already up to date {fresh}, "
             f"too few comments {thin}, not built {failed}"
         )
+        if broken or (failed and ai_failed_the_run("unavailable")):
+            raise CommandError(f"{failed} summaries and {broken} cards were not built")

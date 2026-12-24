@@ -551,13 +551,14 @@ def test_shift_sms_recap_candidates_uses_o1_batched_preloads():
 # ─── 3. Item #2B: draft_reminders batching, atomic claim & advisory lock ────
 
 
+@pytest.mark.django_db  # each try is written to the audit log first
 def test_draft_reminders_o1_batching_atomic_claim_and_rollback_on_failure():
     now = datetime(2026, 12, 12, 16, 0, tzinfo=dt_tz.utc)
     tenant = SimpleNamespace(id=5, name="Glow Co", checkin_code="GL-1", checkin_timesheet_only=False)
-    ev1 = SimpleNamespace(id=701, tenant=tenant, name="Store 1", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
-    ev2 = SimpleNamespace(id=702, tenant=tenant, name="Store 2", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
-    ev3 = SimpleNamespace(id=703, tenant=tenant, name="Store 3", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
-    ev4 = SimpleNamespace(id=704, tenant=tenant, name="Store 4", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
+    ev1 = SimpleNamespace(id=701, tenant=tenant, tenant_id=5, name="Store 1", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
+    ev2 = SimpleNamespace(id=702, tenant=tenant, tenant_id=5, name="Store 2", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
+    ev3 = SimpleNamespace(id=703, tenant=tenant, tenant_id=5, name="Store 3", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
+    ev4 = SimpleNamespace(id=704, tenant=tenant, tenant_id=5, name="Store 4", end_time=now - timedelta(hours=4), date=now - timedelta(hours=8), start_time=now - timedelta(hours=8))
 
     def _amb(aid: int, email: str):
         return SimpleNamespace(id=aid, user=SimpleNamespace(first_name=f"BA{aid}", email=email))

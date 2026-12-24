@@ -28,7 +28,7 @@ from django.db import transaction
 from django.utils import timezone
 from django.utils.html import escape
 
-from ambassadors.models import AmbassadorEvent, Attendance, OpenShift
+from ambassadors.models import Ambassador, AmbassadorEvent, Attendance, OpenShift
 from events.envelopes import _admin_request_url
 from events.event_confirmations import (
     CONFIRMATION_FROM_EMAIL,
@@ -740,13 +740,16 @@ def execute_shift_release(
         open_shift_id: int | None = None
         if target.event is not None:
             spot_reopened = True
-            released_user = None
-            if target.booking and target.booking.ambassador and target.booking.ambassador.user_id:
-                released_user = target.booking.ambassador.user
+            # A shift that was not booked on the board has no booking row here.
+            released_by_id = (
+                Ambassador.objects.filter(pk=amb_id)
+                .values_list("user_id", flat=True)
+                .first()
+            )
             try:
                 os_row = OpenShift.objects.create(
                     event=target.event,
-                    released_by=released_user,
+                    released_by_id=released_by_id,
                 )
                 open_shift_id = os_row.id
             except Exception:  # noqa: BLE001

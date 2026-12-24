@@ -34,9 +34,11 @@ class Command(BaseCommand):
             view_uuid=(opts.get("view_uuid") or "").strip(),
             today=ref_day,
         )
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Saved view digests done: checked={res['checked']} sent={res['sent']} "
-                f"skipped={res['skipped']} failed={res['failed']}."
-            )
+        done = (
+            f"Saved view digests done: checked={res['checked']} sent={res['sent']} "
+            f"skipped={res['skipped']} failed={res['failed']}."
         )
+        if res["failed"]:
+            # After the others were sent, so the job still shows as failed.
+            raise CommandError(done)
+        self.stdout.write(self.style.SUCCESS(done))
