@@ -1,0 +1,111 @@
+name: Overnight AI batch jobs (Wave 47 helpers)
+
+# Fires `/internal/cron/ai-batch-overnight` on Cloud Run, which delegates to
+# `recaps/management/commands/run_ai_batch_jobs.py` (equivalent local CLI:
+# `uv run python manage.py run_ai_batch_jobs --dry-run --job all`).
+#
+# Coordinates the four reusable `utils/batch_jobs.py` 24h Batch API helpers:
+#   - receipts -> recaps/receipt_reader.py (receipt_reader)
+#   - mentions -> consumer_mentions/tagging.py (consumer_mentions)
+#   - comments -> recaps/comment_insights.py (comment_insights)
+#   - feedback -> recaps/feedback_themes.py (feedback_themes)
+#
+# Safety default: runs default to `dry_run=true`, so zero paid OpenAI Batch API
+# uploads happen until live mode is intentionally enabled. Secret-gated via
+# `X-Cron-Secret` (`secrets.INTERNAL_CRON_SECRET`).
+
+on:
+  # No schedule: it only practises, and the owner keeps it off.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: plan batches without uploading or calling OpenAI"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      job:
+        description: "Which batch job to run"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - "all"
+          - "receipts"
+          - "mentions"
+          - "comments"
+          - "feedback"
+      mode:
+        description: "Batch lifecycle step"
+        required: false
+        default: "submit"
+        type: choice
+        options:
+          - "submit"
+          - "collect"
+      limit:
+        description: "Maximum envelopes per job (1..500)"
+        required: false
+        default: "100"
+      tenant:
+        description: "Limit to one tenant id (blank = all recent active brands)"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  ai-batch-overnight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fire ai-batch-overnight cron endpoint
+        env:
+          CRON_URL: https://spark-api-new-490085168610.us-central1.run.app/internal/cron/ai-batch-overnight
+          CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
+          JOB: ${{ github.event.inputs.job || 'all' }}
+          MODE: ${{ github.event.inputs.mode || 'submit' }}
+          LIMIT: ${{ github.event.inputs.limit || '100' }}
+          TENANT: ${{ github.event.inputs.tenant || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::INTERNAL_CRON_SECRET is not set in repo secrets."
+            exit 1
+          fi
+          STATUS="000"
+          for ATTEMPT in 1 2 3; do
+            STATUS=$(curl -sS --max-time 900 -o /tmp/cron-response.json -w '%{http_code}' \
+              -X POST "$CRON_URL" \
+              -H "X-Cron-Secret: $CRON_SECRET" \
+              --data-urlencode "dry_run=$DRY_RUN" \
+              --data-urlencode "job=$JOB" \
+              --data-urlencode "mode=$MODE" \
+              --data-urlencode "limit=$LIMIT" \
+              --data-urlencode "tenant=$TENANT") || STATUS="000"
+            echo "Attempt $ATTEMPT -> HTTP $STATUS"
+            if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
+              break
+            fi
+            [ "$ATTEMPT" -lt 3 ] && sleep $((ATTEMPT * 15))
+          done
+          python3 - <<'PY'
+          import json, os
+          raw = open("/tmp/cron-response.json", encoding="utf-8", errors="replace").read() if os.path.exists("/tmp/cron-response.json") else ""
+          try:
+              d = json.loads(raw)
+              print(json.dumps(d, indent=2))
+          except ValueError:
+              print("Non-JSON response:", " ".join(raw.split())[:300] or "(empty body)")
+          PY
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Cron endpoint returned $STATUS"
+            exit 1
+          fi

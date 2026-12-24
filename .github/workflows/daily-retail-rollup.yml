@@ -8,23 +8,14 @@ name: Daily retail roll-up
 # (set via the "Set daily retail roll-up" workflow) and recipients get mail.
 # Empty days are skipped; a day is never sent twice (TenantDailyRollupSend).
 #
-# Schedule: 19:00, 20:00 and 21:00 UTC gated to 12:00–13:59 Pacific
-# (not_before=12, not_after=14), so the send lands at 12:00 PM Pacific in both
-# PDT and PST. PDT: 12 PM sends, 1 PM is a backup for a dropped/late noon run,
-# 2 PM skips. PST: 11 AM skips (unless GitHub delays it past noon), 12 PM
-# sends, 1 PM is the backup. The per-day stamp keeps it to one email.
+# No schedule: the owner keeps this email off (December 2026). It used to start
+# at 19:00, 20:00 and 21:00 UTC with not_before=12 and not_after=14, which is
+# noon Pacific all year.
 #
 # Manual runs default to DRY RUN. preview_to sends ONE copy to an
 # @igniteproductions.co address even while the tenant is off.
-#
-# GitHub only fires `schedule:` from the default branch (main); the endpoint
-# deploys from develop. This file must live on BOTH branches.
 
 on:
-  schedule:
-    - cron: "0 19 * * *"
-    - cron: "0 20 * * *"
-    - cron: "0 21 * * *"
   workflow_dispatch:
     inputs:
       tenant:
