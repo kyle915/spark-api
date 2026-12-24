@@ -13,8 +13,7 @@ Everything is tenant-scoped with the same posture as receipts/recaps: a
 client-role caller is pinned to their own tenant (and may only inspect an
 event in that tenant); admins (spark-admin / staff / super /
 @igniteproductions.co) can inspect any tenant's event. The event handle may
-be the event UUID (what the web app routes by) OR its numeric pk — mirroring
-``recaps.report_service.get_report_request``.
+be the event UUID, its global id (what the web app sends) OR its numeric pk.
 
 There is no headcount / "ambassadors needed" field on Event or its Request
 (verified against the model), so ``needed`` is always null and ``fillRate``
@@ -32,6 +31,7 @@ import strawberry
 from asgiref.sync import sync_to_async
 
 from django.db.models import Prefetch
+from graphql import GraphQLError
 
 from ambassadors.models import Ambassador, AmbassadorEvent
 from ambassadors.staffing_suggestions import (
@@ -40,7 +40,7 @@ from ambassadors.staffing_suggestions import (
 )
 from availability.models import AmbassadorAvailability
 from events.models import Event
-from utils.graphql.mixins import SparkGraphQLMixin
+from utils.graphql.mixins import SparkGraphQLMixin, resolve_id_to_int
 from utils.graphql.permissions import (
     StrictIsAuthenticated,
     email_grants_ignite_admin,
@@ -195,7 +195,7 @@ class StaffingQueries:
     ) -> EventStaffing | None:
         """Fill counts + a ranked BA shortlist for one event.
 
-        `event_id` accepts the event UUID or its numeric pk. Tenant-scoped:
+        `event_id` accepts the event UUID, its global id or its numeric pk. Tenant-scoped:
         the event must belong to the caller's tenant (clients) / any tenant
         (admins); returns null when the event doesn't exist or is out of
         scope. Suggestions exclude BAs already assigned to the event and are
@@ -235,8 +235,8 @@ class StaffingQueries:
                 event = event_qs.filter(uuid=identifier).first()
             except (ValueError, AttributeError, TypeError):
                 try:
-                    event = event_qs.filter(id=int(identifier)).first()
-                except (ValueError, TypeError):
+                    event = event_qs.filter(id=resolve_id_to_int(identifier)).first()
+                except (GraphQLError, ValueError, TypeError):
                     event = None
             if event is None:
                 return None
@@ -388,7 +388,7 @@ class StaffingSuggestionQueries:
     ) -> List[StaffingSuggestion]:
         """Ranked best-fit BA suggestions for one event (weighted, transparent).
 
-        ``event_id`` accepts the event UUID or its numeric pk. Tenant-scoped via
+        ``event_id`` accepts the event UUID, its global id or its numeric pk. Tenant-scoped via
         the event's tenant: a client-role caller may only inspect events in
         their OWN tenant (``resolve_target_tenant_id`` posture), admins
         (spark-admin / staff / superuser / ``@igniteproductions.co``) may
@@ -427,10 +427,10 @@ class StaffingSuggestionQueries:
                 ).first()
             except (ValueError, AttributeError, TypeError):
                 try:
-                    event = event_qs.filter(id=int(identifier)).only(
+                    event = event_qs.filter(id=resolve_id_to_int(identifier)).only(
                         "id", "tenant_id"
                     ).first()
-                except (ValueError, TypeError):
+                except (GraphQLError, ValueError, TypeError):
                     event = None
             if event is None:
                 return []
