@@ -559,7 +559,10 @@ class EventConfirmationMutations:
 
         def _go():
             from ambassadors.models import AmbassadorEvent
-            from events.event_confirmations import send_confirmation_stage
+            from events.event_confirmations import (
+                NO_ANSWER_NOTE,
+                send_confirmation_stage,
+            )
             from events.models import Event, EventConfirmation, TimeZone
 
             try:
@@ -648,6 +651,8 @@ class EventConfirmationMutations:
                     # The row is saved either way — the admin can retry the send
                     # without re-typing the shift.
                     note = f" Saved, but the email didn't send ({result.reason})."
+                elif result.unsure:
+                    note = f" {NO_ANSWER_NOTE}"
             else:
                 note = " Saved without emailing."
 

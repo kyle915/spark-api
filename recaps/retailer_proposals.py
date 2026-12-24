@@ -24,6 +24,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -227,9 +228,21 @@ def unlisted_store_name(evidence: Evidence) -> Suggestion | None:
     return None
 
 
-def places_lookup(address: str, *, timeout: float = 6.0) -> Suggestion | None:
-    """The business Google Maps lists at this street address, or None. Never
-    raises; returns None when no key is set or the API is not enabled."""
+class LookupUnavailable(Exception):
+    """Google Maps or the AI model gave no answer, so nothing was learned about
+    the event. ``paused``: Spark's own daily AI limit is why."""
+
+    def __init__(self, message: str, *, paused: bool = False):
+        super().__init__(message)
+        self.paused = paused
+
+
+def places_lookup(
+    address: str, *, timeout: float = 6.0, must_answer: bool = False
+) -> Suggestion | None:
+    """The business Google Maps lists at this street address, or None. None
+    too when no key is set or Google refuses the request. When Google does not
+    answer: None, or :class:`LookupUnavailable` with ``must_answer``."""
     from utils.map_matching import _google_maps_api_key
 
     key = _google_maps_api_key()
@@ -248,12 +261,16 @@ def places_lookup(address: str, *, timeout: float = 6.0) -> Suggestion | None:
             },
             timeout=timeout,
         )
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise LookupUnavailable(f"HTTP {resp.status_code}")
         if resp.status_code != 200:
             logger.info("retailer proposal: Places lookup returned %s", resp.status_code)
             return None
         places = (resp.json() or {}).get("places") or []
-    except Exception:  # noqa: BLE001 — a lookup must never break the caller
+    except Exception as exc:  # noqa: BLE001 — a lookup must never break the caller
         logger.info("retailer proposal: Places lookup failed", exc_info=True)
+        if must_answer:
+            raise LookupUnavailable("Google Maps did not answer") from exc
         return None
 
     for place in places:
@@ -326,8 +343,10 @@ _AI_SYSTEM = (
 
 
 def ai_suggestion(evidence: Evidence, retailers: list[tuple[int, str]]) -> Suggestion | None:
-    """Ask the text model to read the evidence. None when AI is not
-    configured, fails, or declines to name a retailer."""
+    """Ask the text model to read the evidence. None when it declines to name
+    a retailer or its answer is no use; :class:`LookupUnavailable` when it
+    cannot be asked at the moment."""
+    from recaps.receipt_reader import WAIT_KINDS
     from utils.ai_text import AiUnavailable, generate_json
 
     texts = [(s, t) for s, t in evidence.items if s != "address"]
@@ -349,7 +368,9 @@ def ai_suggestion(evidence: Evidence, retailers: list[tuple[int, str]]) -> Sugge
             small=True,
             service_tier="flex",
         )
-    except AiUnavailable:
+    except AiUnavailable as exc:
+        if exc.kind in WAIT_KINDS or not settings.OPENAI_API_KEY:
+            raise LookupUnavailable(str(exc), paused=exc.kind == "cap") from exc
         return None
     except Exception:  # noqa: BLE001
         logger.info("retailer proposal: AI call failed", exc_info=True)
@@ -374,6 +395,9 @@ def ai_suggestion(evidence: Evidence, retailers: list[tuple[int, str]]) -> Sugge
 
 
 def suggest_for_event(event, *, use_network: bool = True) -> tuple[Suggestion | None, Evidence]:
+    """The best suggestion and what it was read from. Raises
+    :class:`LookupUnavailable` when there is none only because a lookup did
+    not answer."""
     from events.models import Retailer
 
     evidence = gather_evidence(event)
@@ -385,12 +409,18 @@ def suggest_for_event(event, *, use_network: bool = True) -> tuple[Suggestion | 
     )
     suggestion = match_known_retailer(evidence, retailers) or unlisted_store_name(evidence)
     if suggestion is None and use_network:
-        suggestion = places_lookup(evidence.address)
+        no_maps = None
+        try:
+            suggestion = places_lookup(evidence.address, must_answer=True)
+        except LookupUnavailable as exc:
+            no_maps = exc
         if suggestion is not None:
             rid = {_norm(n): r for r, n in retailers}.get(_norm(suggestion.name))
             suggestion.retailer_id = rid
         else:
             suggestion = ai_suggestion(evidence, retailers)
+        if suggestion is None and no_maps is not None:
+            raise no_maps
     return suggestion, evidence
 
 
@@ -399,7 +429,8 @@ def propose_for_event(event, *, use_network: bool = True, dry_run: bool = False)
 
     Returns the proposal row, a :class:`Suggestion` on a dry run, or None when
     the event already has a retailer or nothing could be suggested. An
-    accepted or dismissed proposal is never reopened.
+    accepted or dismissed proposal is never reopened. Nothing is stored when
+    :class:`LookupUnavailable` is raised, so a later run tries again.
     """
     from recaps.models import RetailerProposal
 
@@ -434,6 +465,21 @@ def propose_for_event(event, *, use_network: bool = True, dry_run: bool = False)
         )
     proposal, _ = RetailerProposal.objects.update_or_create(event_id=event.id, defaults=defaults)
     return proposal if suggestion is not None else None
+
+
+def give_up_on_event(event, exc: Exception) -> None:
+    """Remember an event the code cannot handle as "nothing found", so it
+    neither fails every run nor keeps the events behind it waiting."""
+    from recaps.models import RetailerProposal
+
+    RetailerProposal.objects.get_or_create(
+        event_id=event.id,
+        defaults={
+            "tenant_id": event.tenant_id,
+            "status": RetailerProposal.STATUS_NONE,
+            "reason": f"Could not be checked: {type(exc).__name__}",
+        },
+    )
 
 
 def pending_proposal_for_event(event_id: int | None):

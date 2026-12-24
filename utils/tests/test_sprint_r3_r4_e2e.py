@@ -65,7 +65,6 @@ GRAPHQL_ENDPOINTS = {
 # Authoritative unique cron slugs triggered by the 35 active GHA `schedule:`
 # workflows (before M6 disables duplicate GHA schedule triggers).
 EXPECTED_SCHEDULED_CRON_SLUGS = frozenset({
-    "activation-autopilot",
     "audit-brand-group-sheet-config",
     "audit-tenant-onboarding",
     "auto-clock-out",
@@ -82,7 +81,6 @@ EXPECTED_SCHEDULED_CRON_SLUGS = frozenset({
     "process-pos-feed-drops",
     "read-shelf-photos",
     "recap-data-health",
-    "recap-nudges",
     "refresh-product-knowledge",
     "sales-assist",
     "score-recap-photos",
@@ -92,15 +90,11 @@ EXPECTED_SCHEDULED_CRON_SLUGS = frozenset({
     "send-document-expiry-reminders",
     "send-executive-summary",
     "send-monthly-executive-snapshots",
-    "send-new-gig-digest",
-    "send-payment-notifications",
-    "send-recap-reminders",
     "send-saved-view-digests",
     "send-scheduled-client-reports",
     "send-weekly-buyer-digest",
     "shift-confirmations",
     "shift-ops-tick",
-    "sync-tenant-to-sheet-incremental",
     "walkup-draft-reminders",
     "weekly-mileage-report",
 })

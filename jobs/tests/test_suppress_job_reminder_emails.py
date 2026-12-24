@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pytest
 from django.core.management import call_command
 
-MAIL_PATH = "utils.mailer.Mailer.send"
+MAIL_PATH = "utils.mailer.Mailer.send_now"
 
 
 @pytest.mark.django_db

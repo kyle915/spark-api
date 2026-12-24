@@ -10,9 +10,8 @@ date / retailer / flavor / age breakdowns) whose formulas read from a raw
     columns by name (Brand Ambassador / Date / Store/Location / Retailer +
     every custom-template field) — so the column order, the Summary tab, and
     all its formulas are preserved,
-  * clears only the DATA rows (row 2 down) and rewrites them each run (full
-    refresh — edits/deletions stay accurate), leaving row 1 and other tabs
-    untouched,
+  * rewrites only the DATA rows (row 2 down) each run (full refresh —
+    edits/deletions stay accurate), leaving row 1 and other tabs untouched,
   * writes with USER_ENTERED so numbers/dates land as real numbers/dates and
     the Summary's SUM/QUERY math keeps working.
 
@@ -388,6 +387,43 @@ def _read_header(svc, sheet_id: str, tab: str) -> list[str]:
     return [str(c) for c in values[0]] if values else []
 
 
+def replace_values(
+    svc, sheet_id: str, tab: str, grid: list[list], *, first_row: int = 1, last_col: str = "ZZ"
+) -> None:
+    """Put ``grid`` in the tab from ``first_row`` down, and empty whatever an
+    older, longer or wider version left in columns A to ``last_col``.
+
+    One write rather than a clear and a write: when Google fails, the tab still
+    holds its old rows.
+    """
+    values = svc.spreadsheets().values()
+    old = (
+        values.get(
+            spreadsheetId=sheet_id,
+            range=f"'{tab}'!A{first_row}:{last_col}",
+            valueRenderOption="FORMULA",
+        )
+        .execute(num_retries=2)
+        .get("values")
+        or []
+    )
+    width = max((len(row) for row in [*grid, *old]), default=0)
+    rows = [*grid, *([[]] * (len(old) - len(grid)))]
+    if not width:
+        return
+    # A null leaves the cell as it was; an empty string empties it.
+    values.update(
+        spreadsheetId=sheet_id,
+        range=f"'{tab}'!A{first_row}",
+        valueInputOption="USER_ENTERED",
+        body={
+            "values": [
+                ["" if v is None else v for v in row] + [""] * (width - len(row)) for row in rows
+            ]
+        },
+    ).execute(num_retries=2)
+
+
 def refresh_recap_export(tenant) -> dict:
     """Dispatch a tenant's recap-data export.
 
@@ -462,20 +498,12 @@ def export_tenant_recaps_to_sheet(tenant, *, tab: str = DEFAULT_TAB, sheet_url: 
             ).execute()
             wrote_header = True
 
-        # Clear existing data rows (row 2 down) without touching the header
-        # row or any other tab, then write the fresh rows. USER_ENTERED so
+        # Replace the data rows (row 2 down) without touching the header row,
+        # the columns right of it or any other tab. USER_ENTERED so
         # numbers/dates/currency parse as values the Summary formulas can sum.
-        end_col = _col_letter(max(ncols, 1))
-        svc.spreadsheets().values().clear(
-            spreadsheetId=sheet_id, range=f"'{tab}'!A2:{end_col}"
-        ).execute()
-        if rows:
-            svc.spreadsheets().values().update(
-                spreadsheetId=sheet_id,
-                range=f"'{tab}'!A2",
-                valueInputOption="USER_ENTERED",
-                body={"values": rows},
-            ).execute()
+        replace_values(
+            svc, sheet_id, tab, rows, first_row=2, last_col=_col_letter(max(ncols, 1))
+        )
 
         # Make every data row share the first row's look. New recaps that grew
         # past the client's originally-formatted range would otherwise render

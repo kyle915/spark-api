@@ -52,6 +52,7 @@ from recaps.models import CustomFieldValue, CustomRecap, Recap
 from recaps.store_places import tenant_places
 from recaps.types import _sold_units_from_fields
 from staffing.conflicts import ShiftConflict, find_ba_shift_conflicts
+from staffing.late_shifts import late_people
 from staffing.models import NoShowCascadeAlert
 from store_logistics.service import resolve_non_request_store
 from tenants.models import Tenant
@@ -518,7 +519,8 @@ def _checkin_reliability_by_ambassador(
     Evaluates past approved shifts within the 18-month lookback window:
     - Clock-in <= start + 15m -> on-time (1.0 credit)
     - Clock-in > start + 15m  -> late (0.5 credit)
-    - No clock-in with ``no_show_alerted_at`` or a ``NoShowCascadeAlert`` -> 0.0
+    - No clock-in with ``no_show_alerted_at``, a ``NoShowCascadeAlert`` or a
+      late-shift email to staff -> 0.0
     - No clock-in when no attendance exists (legacy) -> 0.85 credit
     - Plus ``OpenShift`` releases count as 0.0 and claims count as 1.0.
     """
@@ -569,6 +571,7 @@ def _checkin_reliability_by_ambassador(
 
     cascade_missed_pairs: set[tuple[int, int]] = set()
     if event_ids:
+        cascade_missed_pairs |= late_people(cutoff)
         for amb_id, ev_id in NoShowCascadeAlert.objects.filter(
             missing_ambassador_id__in=ba_ids,
             event_id__in=event_ids,

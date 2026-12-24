@@ -12,6 +12,7 @@ from django.test import Client
 from tenants.tests.base import BaseGraphQLTestCase
 from utils.abuse import detection
 from utils.abuse.models import AmbassadorReadLog, AuditLogEntry, UsageBucket
+from utils.send_once import NotAccepted
 
 NOW = datetime(2026, 11, 17, 18, 0, tzinfo=timezone.utc)
 BROWSER = "Mozilla/5.0 (Macintosh) Chrome/131"
@@ -91,11 +92,38 @@ class TestDetector(BaseGraphQLTestCase):
 
         def fake_send_now(mailer):
             sent.append(mailer.envelope().to_emails)
+            return True
 
         with mock.patch("utils.mailer.Mailer.send_now", fake_send_now):
-            assert detection.send_report([f], 24) == 1
             assert detection.send_report([], 24) == 0
+            assert detection.send_report([f], 24) == 1
+            # A second run the same day finds the same person and stays quiet.
+            assert detection.send_report([f], 24) == 0
         assert sent == [[TEAM]]
+
+    def test_a_second_person_the_same_day_is_reported(self, settings):
+        settings.ABUSE_ALERT_EMAILS = [TEAM]
+        one, two = (
+            detection.Finding("user", user.pk, user.email, self.tenant.id, ["throttled"])
+            for user in (self.bot, self.normal)
+        )
+        brand = detection.Finding("tenant", None, "", self.tenant.id, ["throttled"])
+        with mock.patch("utils.mailer.Mailer.send_now", return_value=True):
+            assert detection.send_report([one], 24) == 1
+            assert detection.send_report([one, two], 24) == 1
+            assert detection.send_report([two, brand], 24) == 1
+            assert detection.send_report([one, two, brand], 24) == 0
+            assert detection.send_report([two], 24) == 0
+
+    def test_a_refused_report_is_sent_by_the_next_run(self, settings):
+        settings.ABUSE_ALERT_EMAILS = [TEAM]
+        f = detection.Finding("user", self.bot.pk, "bot@brand.test", self.tenant.id,
+                              ["page_walking"], {"paged": 900})
+        with mock.patch("utils.mailer.Mailer.send_now", return_value=False):
+            with pytest.raises(NotAccepted):
+                detection.send_report([f], 24)
+        with mock.patch("utils.mailer.Mailer.send_now", return_value=True):
+            assert detection.send_report([f], 24) == 1
 
 
 @pytest.mark.django_db

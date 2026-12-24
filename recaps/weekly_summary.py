@@ -39,6 +39,7 @@ import logging
 import re
 import sys
 import threading
+import time
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -776,6 +777,7 @@ def generate_week_drafts(
     tenant_id: int | None = None,
     apply: bool = False,
     period: str = PERIOD_WEEK,
+    deadline: float | None = None,
 ) -> dict:
     """Draft missing summaries and auto-refresh untouched weekly summaries when new recaps are approved.
 
@@ -784,6 +786,8 @@ def generate_week_drafts(
       approved-recap facts changed since ``generated_at`` is refreshed automatically.
     - Any summary that staff manually edited, emailed, manually reviewed, or
       pulled back to draft stays locked (``result = "exists"``). Sends nothing.
+    - Past ``deadline`` (``time.monotonic()``) no other brand is started; the next
+      run finds what is still missing.
     """
     from tenants.models import Tenant, TenantWeeklySummary
 
@@ -803,6 +807,10 @@ def generate_week_drafts(
     results = []
     for tenant in tenants.order_by("id"):
         entry = {"tenant_id": tenant.id, "tenant_name": tenant.name}
+        if deadline is not None and time.monotonic() > deadline:
+            entry["result"] = "next_run"
+            results.append(entry)
+            continue
         existing_row = existing_rows.get(tenant.id)
         if existing_row is not None:
             if not _is_auto_refreshable_summary(existing_row):
@@ -876,6 +884,8 @@ def generate_week_drafts(
         "mode": "apply" if apply else "dry_run",
         "written": sum(1 for r in results if r["result"] == "written"),
         "refreshed": sum(1 for r in results if r["result"] == "refreshed"),
+        "failed": sum(1 for r in results if r.get("reason") == REASON_UNAVAILABLE),
+        "next_run": sum(1 for r in results if r["result"] == "next_run"),
         "emails_sent": 0,
         "tenants": results,
     }
@@ -887,6 +897,7 @@ def catch_up_week_drafts(
     tenant_id: int | None = None,
     apply: bool = False,
     today: date | None = None,
+    deadline: float | None = None,
 ) -> dict:
     """Sweep the last ``lookback_weeks`` finished weeks (oldest to newest).
 
@@ -909,6 +920,7 @@ def catch_up_week_drafts(
                 tenant_id=tenant_id,
                 apply=apply,
                 period=PERIOD_WEEK,
+                deadline=deadline,
             )
         )
     latest = weeks_out[-1]
@@ -920,6 +932,8 @@ def catch_up_week_drafts(
         "mode": "apply" if apply else "dry_run",
         "written": sum(w["written"] for w in weeks_out),
         "refreshed": sum(w["refreshed"] for w in weeks_out),
+        "failed": sum(w["failed"] for w in weeks_out),
+        "next_run": sum(w["next_run"] for w in weeks_out),
         "emails_sent": 0,
         "tenants": latest["tenants"],
         "weeks": weeks_out,

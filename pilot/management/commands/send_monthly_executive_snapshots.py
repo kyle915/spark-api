@@ -56,7 +56,9 @@ class Command(BaseCommand):
             month=month,
         )
         self.stdout.write(json.dumps(result, indent=2, default=str))
-        broken = [row["tenant_id"] for row in result["details"] if row.get("error")]
+        broken = [
+            row["tenant_id"] for row in result["details"] if row["status"] == "failed"
+        ]
         if broken:
             # After the others were sent, so the job still shows as failed.
-            raise CommandError(f"No snapshot could be built for tenants {broken}")
+            raise CommandError(f"No snapshot was sent for tenants {broken}")

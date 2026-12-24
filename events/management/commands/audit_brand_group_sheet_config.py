@@ -121,11 +121,11 @@ class Command(BaseCommand):
 
     def _send_alert(self, summary: str, mismatches: list[str]) -> None:
         try:
-            from tenants.support import _resolve_ignite_recipients
+            from tenants.support import staff_recipients
             from utils.mailer import Envelope, Mailer
 
             body = "<br>".join(mismatches)
-            recipients = _resolve_ignite_recipients()
+            recipients = staff_recipients()
             if not recipients:
                 return
 

@@ -118,6 +118,14 @@ def _resolve_ignite_recipients() -> list[str]:
     )
 
 
+def staff_recipients() -> list[str]:
+    """The Ignite list above without the outside addresses on it, for what only
+    staff should read."""
+    from utils.graphql.permissions import is_ignite_domain_email
+
+    return [a for a in _resolve_ignite_recipients() if is_ignite_domain_email(a)]
+
+
 def _normalize_category(raw: str | None) -> str:
     value = (raw or "").strip().lower()
     return value if value in _VALID_CATEGORIES else SupportTicket.CATEGORY_OTHER

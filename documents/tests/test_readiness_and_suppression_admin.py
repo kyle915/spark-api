@@ -350,8 +350,9 @@ def test_compute_ba_shift_readiness_enforcement_off_skips_brand_cert():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.django_db
 def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
-    store = _InMemoryAuditStore()
+    nudges = AuditLogEntry.objects.filter(kind=READINESS_NUDGE_KIND)
     now = timezone.now()
     tenant = SimpleNamespace(id=42, name="Liquid Death")
     state = SimpleNamespace(code="TX")
@@ -426,7 +427,7 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
     sent_emails: list[tuple[str, str, str]] = []
     sent_sms: list[tuple[str, str]] = []
 
-    def _fake_email(to_email, subject, body, *, context="document_expiry"):
+    def _fake_email(to_email, subject, body, *, context="document_expiry", nudge=None):
         sent_emails.append((to_email, subject, body))
         return True
 
@@ -439,7 +440,6 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
         patch.object(BrandCertification, "objects", cert_mgr),
         patch.object(TrainingHub, "objects", hub_mgr),
         patch.object(AmbassadorEvent, "objects", ae_mgr),
-        patch.object(AuditLogEntry, "objects", store),
         patch("documents.readiness.compute_ba_shift_readiness", return_value=readiness_map),
         patch(
             "documents.management.commands.send_document_expiry_reminders._send_expiry_email",
@@ -455,7 +455,7 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
         call_command("send_document_expiry_reminders", "--readiness-hours", "0", stdout=out_skip)
         assert sent_emails == []
         assert sent_sms == []
-        assert len(store.rows) == 0
+        assert not nudges.exists()
 
         # 2) --dry-run logs without sending or writing AuditLogEntry.
         out_dry = io.StringIO()
@@ -469,7 +469,7 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
         assert "[dry-run] readiness amb=301 event=900" in out_dry.getvalue()
         assert sent_emails == []
         assert sent_sms == []
-        assert len(store.rows) == 0
+        assert not nudges.exists()
 
         # 3) Live run nudges BA 301 once (Email + SMS) and skips ready BA 302.
         out_live = io.StringIO()
@@ -479,12 +479,12 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
         assert sent_emails[0][0] == "ba.missing@ignite.test"
         assert "Independent Contractor Agreement (ICA)" in sent_emails[0][2]
         assert "Wingspan payout setup / W-9" in sent_emails[0][2]
-        assert "/onboarding" in sent_emails[0][2]
+        assert "Text 775-406-0435" in sent_emails[0][2]
+        assert "/onboarding" not in sent_emails[0][2] + sent_sms[0][1]
         assert "/training/LD-777" in sent_emails[0][2]
         assert "Liquid Death" in sent_sms[0][1]
-        assert len(store.rows) == 1
-        assert store.rows[0].kind == READINESS_NUDGE_KIND
-        assert store.rows[0].operation == readiness_nudge_operation(301, 900)
+        assert nudges.get().operation == readiness_nudge_operation(301, 900)
+        assert nudges.get().params["channels"] == ["email", "sms"]
         assert django_cache.get(readiness_nudge_cache_key(301, 900)) is True
 
         # 4) Second run is deduplicated by cache + AuditLogEntry (zero repeat sends).
@@ -492,7 +492,7 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
         call_command("send_document_expiry_reminders", "--readiness-hours", "72", stdout=out_repeat)
         assert len(sent_emails) == 1
         assert len(sent_sms) == 1
-        assert len(store.rows) == 1
+        assert nudges.count() == 1
 
         # 5) Even after cache clear, AuditLogEntry still prevents re-sending!
         django_cache.clear()

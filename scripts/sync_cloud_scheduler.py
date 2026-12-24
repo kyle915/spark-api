@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Put named Spark cron jobs on Google Cloud Scheduler, a few at a time.
 
-    # what is ready, what waits, what stays on GitHub, and why
+    # what may run on Google, what stays where it is, and why
     python3 scripts/sync_cloud_scheduler.py
 
     # exactly what would be created or updated (changes nothing)
     python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out,read-recap-receipts
 
-    # do it; then stop, restart or remove them
+    # do it: a new job is created paused, so starting it is a step of its own
     python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --apply
-    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --pause --apply
     python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --resume --apply
-    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --delete --apply
 
-Only jobs in ``GOOGLE_JOBS`` can be touched, and only when named: nothing here
-acts on "all jobs". ``SCHEDULED_JOBS`` stays the record of every scheduled job
-and of GitHub's schedule for it. Several of those send messages, spend on AI,
-or were stopped on purpose, so they need a decision before they get a plan.
+    # stop or remove one; or take one whole group instead of names
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --pause --apply
+    python3 scripts/sync_cloud_scheduler.py --jobs auto-clock-out --delete --apply
+    python3 scripts/sync_cloud_scheduler.py --group first --pause --apply
+
+Only jobs in ``GOOGLE_JOBS`` can be touched, and only by name or one group at a
+time: nothing here acts on "all jobs". ``SCHEDULED_JOBS`` stays the record of
+every scheduled job and of GitHub's schedule for it. The jobs without a plan
+were stopped on purpose or stay on GitHub (``LEFT_ON_GITHUB`` says why), so they
+need the owner's decision first.
 
 Google signs each request for one service account that has no other rights
 (``digest/cron_google_auth.py`` checks it). The ``X-Cron-Secret`` key opens
@@ -77,15 +81,6 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=300,
         description="Daily suspicious GraphQL usage detector",
         workflow_file="abuse-usage-watch.yml",
-    ),
-    CronJobSpec(
-        job_id="activation-autopilot",
-        slug="activation-autopilot",
-        schedule="0 */6 * * *",
-        query_params=(("window_hours", "72"), ("dry_run", "false")),
-        attempt_deadline_s=540,
-        description="Email never-signed-in BAs with upcoming shifts (72h window)",
-        workflow_file="activation-autopilot.yml",
     ),
     CronJobSpec(
         job_id="ai-batch-overnight",
@@ -237,37 +232,6 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="daily-ld-summary.yml",
     ),
     CronJobSpec(
-        job_id="daily-new-gig-digest",
-        slug="send-new-gig-digest",
-        schedule="30 16 * * *",
-        query_params=(("hours", "24"), ("dry_run", "false")),
-        attempt_deadline_s=300,
-        description="Daily new gig digest email",
-        workflow_file="daily-new-gig-digest.yml",
-    ),
-    CronJobSpec(
-        job_id="daily-payment-notifications",
-        slug="send-payment-notifications",
-        schedule="0 17 * * *",
-        query_params=(("since_days", "10"), ("dry_run", "false")),
-        attempt_deadline_s=300,
-        description="Daily ambassador payment notification emails",
-        workflow_file="daily-payment-notifications.yml",
-    ),
-    CronJobSpec(
-        job_id="daily-recap-reminders",
-        slug="send-recap-reminders",
-        schedule="30 2 * * *",
-        query_params=(
-            ("max_age_days", "7"),
-            ("grace_hours", "2"),
-            ("dry_run", "false"),
-        ),
-        attempt_deadline_s=300,
-        description="Daily overdue recap reminders to BAs",
-        workflow_file="daily-recap-reminders.yml",
-    ),
-    CronJobSpec(
         job_id="daily-recap-sheet-export",
         slug="export-recaps-to-sheet",
         schedule="0 11 * * *",
@@ -309,7 +273,7 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         job_id="geocode-account-map",
         slug="geocode-account-map",
         schedule="18 6 * * *",
-        query_params=(("execute", "true"), ("limit", "75")),
+        query_params=(("execute", "true"), ("limit", "50")),
         attempt_deadline_s=300,
         description="Daily Account Map store discovery and Places backfill",
         workflow_file="geocode-account-map.yml",
@@ -368,7 +332,7 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         job_id="prebuild-feedback-themes",
         slug="prebuild-feedback-themes",
         schedule="27 */3 * * *",
-        query_params=(("dry_run", "false"), ("max_seconds", "150")),
+        query_params=(("dry_run", "false"), ("max_seconds", "400")),
         attempt_deadline_s=840,
         description="Every 3h feedback themes prebuilder",
         workflow_file="prebuild-feedback-themes.yml",
@@ -386,7 +350,7 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         job_id="propose-recap-retailers",
         slug="propose-recap-retailers",
         schedule="20 * * * *",
-        query_params=(("dry_run", "false"), ("days", "120"), ("limit", "25")),
+        query_params=(("dry_run", "false"), ("days", "120"), ("limit", "5")),
         attempt_deadline_s=840,
         description="Hourly recap retailer suggestion sweep",
         workflow_file="propose-recap-retailers.yml",
@@ -410,9 +374,9 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         slug="read-shelf-photos",
         schedule="20 */3 * * *",
         query_params=(
-            ("limit", "40"),
+            ("limit", "25"),
             ("since_days", "45"),
-            ("max_seconds", "240"),
+            ("max_seconds", "120"),
         ),
         attempt_deadline_s=540,
         description="Every 3h retail shelf photo AI reader",
@@ -426,19 +390,6 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         attempt_deadline_s=540,
         description="Weekly Monday recap data health anomaly scan",
         workflow_file="recap-data-health.yml",
-    ),
-    CronJobSpec(
-        job_id="recap-nudges",
-        slug="recap-nudges",
-        schedule="0 * * * *",
-        query_params=(
-            ("grace_hours", "1"),
-            ("max_age_hours", "24"),
-            ("dry_run", "false"),
-        ),
-        attempt_deadline_s=300,
-        description="Hourly recap nudge SMS/emails",
-        workflow_file="recap-nudges.yml",
     ),
     CronJobSpec(
         job_id="reconcile-tracker-rows",
@@ -501,7 +452,7 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         query_params=(
             ("since_days", "45"),
             ("limit", "40"),
-            ("max_photos", "60"),
+            ("max_photos", "15"),
         ),
         attempt_deadline_s=900,
         description="Hourly approved recap photo scorer",
@@ -557,19 +508,10 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         workflow_file="shift-ops-tick.yml",
     ),
     CronJobSpec(
-        job_id="sync-tenant-to-sheet-incremental",
-        slug="sync-tenant-to-sheet-incremental",
-        schedule="20 */4 * * *",
-        query_params=(("dry_run", "false"),),
-        attempt_deadline_s=300,
-        description="Every 4h incremental tenant Google Sheet sync",
-        workflow_file="sync-tenant-to-sheet-incremental.yml",
-    ),
-    CronJobSpec(
         job_id="tag-consumer-mentions",
         slug="tag-consumer-mentions",
         schedule="20 9 * * *",
-        query_params=(("dry_run", "false"), ("max_calls", "40"), ("max_seconds", "240")),
+        query_params=(("dry_run", "false"), ("max_calls", "30"), ("max_seconds", "240")),
         attempt_deadline_s=840,
         description="Daily recap consumer brand-mention tagger",
         workflow_file="tag-consumer-mentions.yml",
@@ -578,7 +520,7 @@ SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
         job_id="tag-recap-photos",
         slug="tag-recap-photos",
         schedule="56 * * * *",
-        query_params=(("dry_run", "false"), ("max_calls", "100"), ("max_seconds", "240")),
+        query_params=(("dry_run", "false"), ("max_calls", "40"), ("max_seconds", "120")),
         attempt_deadline_s=900,
         description="Hourly searchable photo library tagger",
         workflow_file="tag-recap-photos.yml",
@@ -675,16 +617,19 @@ OPTIONAL_SCHEDULED_JOBS: tuple[CronJobSpec, ...] = (
 class GooglePlan:
     """How one job runs on Google. Times are UTC."""
 
+    group: str
     schedule: str
     attempt_deadline_s: int
     # 0 when the next run is minutes away anyway, so failures cannot pile up.
     retries: int = 0
-    # Set while something else must happen first; needs --release to apply.
-    waits_for: str = ""
+    # Another planned job does this one's work. Kept so the change can be undone:
+    # a group never creates or starts it, only its own name does.
+    replaced_by: str = ""
 
 
-# Not a GitHub job of its own: there it is one step of shift-ops-tick, which
-# also sends messages. On its own it only retries clock rows a Sheet missed.
+# Not a GitHub job of its own. shift-ops-tick has the same work as a step, so
+# this one ends when the tick runs on Google. For a while both may be on: they
+# start in the same minute, and one lock lets only one of them do the work.
 CLOCK_LINKS_SYNC = CronJobSpec(
     job_id="clock-links-sync",
     slug="clock-links",
@@ -693,56 +638,113 @@ CLOCK_LINKS_SYNC = CronJobSpec(
     description="Retry clock-in and clock-out rows a linked Sheet missed",
 )
 
-# The jobs that may run on Google. Start minutes are at least two apart, so
-# they do not all reach one server copy together. Each is safe to run twice at
-# once or back to back (digest/tests/test_scheduler_double_runs.py), so GitHub's
-# schedule can stay on as a backup.
+# The jobs that may run on Google. No two start in the same minute, so they do
+# not all reach one server copy together. Each is safe to run twice at once or
+# back to back (digest/tests/test_scheduler_double_runs.py and
+# test_message_jobs_once.py), so GitHub's schedule can stay on as a backup.
+# Cloud Run ends a request after 900 seconds (deploy-cloud-run.yml), so no
+# deadline is longer. The jobs that read photos, places or comments, write
+# drafts or offer open shifts stop themselves earlier and leave the rest for
+# their next run. The other message jobs are short; when one is cut off, its
+# retry goes on with the people who were not reached.
 #
-# One of them leaves people a message: auto-clock-out puts one note in the
-# ambassador's Spark notifications for each shift it closes. It sends no text or
-# email, and no phone alert while MOBILE_APP_ENABLED is off. Also,
+# The groups can be switched on one at a time. Only the last six send messages:
+#   shifts   ambassadors, about their own shifts, recaps and documents
+#   staff    Ignite staff only
+#   clients  can reach people at a brand, on that brand's own switches
+#   health   tells staff when a job is late or failing; goes on after those
+#   shelf    waits for the owner's yes: can email a brand's shelf alert
+#   monthly  waits for the owner's yes: these emails have never gone out
+#
+# Elsewhere, auto-clock-out puts one note in the ambassador's Spark
+# notifications for each shift it closes: no text or email. And
 # process-pos-feed-drops tells a client's own system about an import when that
 # client has set up a webhook for it.
+#
+# The AI jobs' limits (in SCHEDULED_JOBS) and times keep a day where every one
+# of them reaches its limit near $4, below the $5 that pauses background AI.
 GOOGLE_JOBS: dict[str, GooglePlan] = {
-    "auto-clock-out": GooglePlan("14 * * * *", 120, retries=1),
-    "clock-links-sync": GooglePlan("1-59/10 * * * *", 240),
-    "read-recap-receipts": GooglePlan("4,19,34,49 * * * *", 840),
-    "reconcile-tracker-rows": GooglePlan("29,59 * * * *", 300),
-    "build-recap-decks": GooglePlan("7-59/10 * * * *", 540),
-    "process-pos-feed-drops": GooglePlan("44 * * * *", 300, retries=1),
-    "sheet-staffing-sync": GooglePlan(
-        "9,24,39,54 * * * *",
-        240,
-        waits_for="the sync's memory fix must be live first",
+    "auto-clock-out": GooglePlan("first", "14 * * * *", 120, retries=1),
+    "clock-links-sync": GooglePlan(
+        "first", "1-59/10 * * * *", 240, replaced_by="shift-ops-tick"
     ),
+    "read-recap-receipts": GooglePlan("first", "4,19,34,49 * * * *", 840),
+    "reconcile-tracker-rows": GooglePlan("first", "29,59 * * * *", 300),
+    "build-recap-decks": GooglePlan("first", "7-59/10 * * * *", 540),
+    "process-pos-feed-drops": GooglePlan("first", "44 * * * *", 300, retries=1),
+    # Six runs a day keep the pace of late 2026 through the old photos.
+    "tag-recap-photos": GooglePlan("photos", "52 */4 * * *", 360),
+    "score-recap-photos": GooglePlan("photos", "42 */2 * * *", 480),
+    "prebuild-feedback-themes": GooglePlan("comments", "32 */4 * * *", 600),
+    "tag-consumer-mentions": GooglePlan("comments", "52 9 * * *", 540),
+    "propose-recap-retailers": GooglePlan("places", "12 * * * *", 480),
+    "geocode-events": GooglePlan("places", "2 */6 * * *", 720),
+    "geocode-account-map": GooglePlan("places", "52 6 * * *", 600),
+    "sheet-staffing-sync": GooglePlan("sheets", "9,24,39,54 * * * *", 240),
+    # Both write to the same spreadsheet, so well apart.
+    "daily-ld-recaps": GooglePlan("sheets", "2 11 * * *", 300, retries=1),
+    "daily-ld-summary": GooglePlan("sheets", "16 11 * * *", 300, retries=1),
+    "daily-recap-sheet-export": GooglePlan("sheets", "22 11 * * *", 300, retries=1),
+    "link-walkin-recaps-to-requests": GooglePlan("sheets", "2 9 * * *", 300),
+    # Without alert=true it only reports in its answer.
+    "audit-brand-group-sheet-config": GooglePlan("sheets", "2 14 * * 1", 300),
+    # Five brands a run, longest-waiting first. Add a start above 20 brands.
+    "refresh-product-knowledge": GooglePlan("writing", "36 9-12 * * 1", 900),
+    "weekly-client-summaries": GooglePlan("writing", "40 3,14 * * *", 900),
+    # The second run writes only what the first did not reach.
+    "monthly-client-drafts": GooglePlan("writing", "10,40 15 1 * *", 900),
+    "brand-insights": GooglePlan("writing", "50 14 * * *", 900),
+    # Seven steps in one request, so nearly the whole ten minutes. It starts no
+    # step it has no time for (TICK_LAST_START_SECONDS in digest/cron_views.py).
+    "shift-ops-tick": GooglePlan("shifts", "1-59/10 * * * *", 540),
+    "shift-confirmations": GooglePlan("shifts", "6 * * * *", 300, retries=1),
+    "walkup-draft-reminders": GooglePlan("shifts", "20 * * * *", 300, retries=1),
+    "daily-document-expiry-reminders": GooglePlan("shifts", "0 17 * * *", 600, retries=1),
+    "weekly-mileage-report": GooglePlan("staff", "0 13 * * 1", 300, retries=1),
+    "recap-data-health": GooglePlan("staff", "3 14 * * 1", 540, retries=1),
+    "abuse-usage-watch": GooglePlan("staff", "18 14 * * *", 300, retries=1),
+    "audit-tenant-onboarding": GooglePlan("staff", "8 15 * * 1", 300, retries=1),
+    # Each message is written down before it goes (utils/send_once.py), so a
+    # second try sends only what surely did not go out.
+    "saved-view-digests": GooglePlan("clients", "0 14 * * *", 600, retries=1),
+    "client-weekly-digest": GooglePlan("clients", "30 14 * * 1", 600, retries=1),
+    "weekly-buyer-digest": GooglePlan("clients", "0 15 * * 1", 600, retries=1),
+    # Staff and each brand's own admins.
+    "weekly-executive-summary": GooglePlan("clients", "30 15 * * 1", 600, retries=1),
+    # Low stock can go to a brand's own contacts; kits go to ambassadors.
+    "inventory-ops-alerts": GooglePlan("clients", "0 16 * * *", 300, retries=1),
+    # 7:33 AM Pacific in winter, 8:33 AM in summer.
+    "check-cron-health": GooglePlan("health", "33 15 * * *", 300, retries=1),
+    # Emails a brand's shelf alert when the recap was approved before its photo
+    # was read. Working hours only, because of that.
+    "read-shelf-photos": GooglePlan("shelf", "22 14,17,20,23 * * *", 480),
+    # A missed month cannot wait for the next one, so these start twice that day.
+    "send-scheduled-client-reports": GooglePlan(
+        "monthly", "32 14,18 1 * *", 900, retries=1
+    ),
+    "monthly-executive-snapshot": GooglePlan("monthly", "32 15,19 1 * *", 900, retries=1),
 }
 
-_SENDS = "sends messages to people"
-_SPENDS = "spends on AI every run"
-_STOPPED = "stopped on purpose; starting it again is the owner's decision"
+_OFF = "the owner keeps it off"
+_STOPPED = f"stopped on purpose; {_OFF}"
+_CRM = "writes drafts in the CRM; stays on GitHub"
+_PRACTICE = "practice runs only"
 
-# Why the other frequent jobs, and the ones that must not start by accident,
-# have no plan.
+# Why every other job has no plan.
 LEFT_ON_GITHUB: dict[str, str] = {
-    "shift-ops-tick": f"{_SENDS}; its steps can send twice when runs overlap",
-    "shift-confirmations": f"{_SENDS}; can send twice when runs overlap",
-    "walkup-draft-reminders": _SENDS,
-    "recap-nudges": "app notifications only, and the app is retired",
-    "daily-retail-rollup": _SENDS,
-    "tag-recap-photos": f"{_SPENDS}, with a large backlog waiting",
-    "score-recap-photos": _SPENDS,
-    "prebuild-feedback-themes": _SPENDS,
-    "read-shelf-photos": _SPENDS,
-    "propose-recap-retailers": "suggestions only; uses paid map lookups",
-    "sync-tenant-to-sheet-incremental": "rewrites client Sheets; no overlap guard yet",
-    "sales-assist": "writes drafts in the CRM",
-    "check-cron-health": _STOPPED,
+    "daily-retail-rollup": f"emails a client's executives; {_OFF}",
     "daily-admin-digest": _STOPPED,
-    "daily-new-gig-digest": _STOPPED,
-    "daily-recap-reminders": _STOPPED,
-    "send-overdue-invoice-reminders": "emails clients; has never been scheduled",
+    "check-pilot-lifecycle": f"has no schedule and would message clients; {_OFF}",
+    "generate-faq-proposals": f"has no schedule and would message clients; {_OFF}",
+    "send-overdue-invoice-reminders": f"has no schedule and would email clients; {_OFF}",
+    "sales-assist": _CRM,
+    "sales-assist-renewals-due": _CRM,
+    "sales-assist-renewals-quarterly": _CRM,
+    "ai-batch-overnight": _PRACTICE,
+    "tag-recap-photos-batch-submit": _PRACTICE,
+    "tag-recap-photos-batch-collect": _PRACTICE,
+    "reconcile-wingspan-payroll": _PRACTICE,
 }
-_NO_PLAN = "no Google plan: runs at most a few times a day"
 
 
 class SyncError(RuntimeError):
@@ -789,28 +791,34 @@ def list_existing_jobs(*, project: str, location: str) -> dict[str, str]:
     }
 
 
-def pick_jobs(names: str, *, release: str = "", creating: bool = True) -> list[str]:
+def group_names() -> list[str]:
+    return list(dict.fromkeys(plan.group for plan in GOOGLE_JOBS.values()))
+
+
+def jobs_in_group(group: str, *, creating: bool = True) -> str:
+    """The group's job names for ``--jobs``. One that another job replaces is
+    left out and named, so it never starts again with the rest."""
+    ready: list[str] = []
+    for job_id, plan in GOOGLE_JOBS.items():
+        if plan.group != group:
+            continue
+        if creating and plan.replaced_by:
+            print(f"[REPLACED] {job_id}: {plan.replaced_by} does its work")
+        else:
+            ready.append(job_id)
+    return ",".join(ready)
+
+
+def pick_jobs(names: str) -> list[str]:
     """Validate ``--jobs``. Refuses the whole request if any name is refused."""
-
-    def split(raw: str) -> list[str]:
-        return list(dict.fromkeys(n.strip() for n in raw.split(",") if n.strip()))
-
-    wanted = split(names)
-    released = split(release)
+    wanted = list(dict.fromkeys(n.strip() for n in names.split(",") if n.strip()))
     if not wanted:
         raise SyncError("Name at least one job with --jobs.")
-    if stray := [name for name in released if name not in wanted]:
-        raise SyncError(f"--release names jobs that are not in --jobs: {', '.join(stray)}")
-    known = _catalogue()
-    problems: list[str] = []
-    for name in wanted:
-        plan = GOOGLE_JOBS.get(name)
-        if name not in known:
-            problems.append(f"{name}: unknown job")
-        elif plan is None:
-            problems.append(f"{name}: {LEFT_ON_GITHUB.get(name, _NO_PLAN)}")
-        elif creating and plan.waits_for and name not in released:
-            problems.append(f"{name}: {plan.waits_for} (then add --release {name})")
+    problems = [
+        f"{name}: {LEFT_ON_GITHUB.get(name, 'unknown job')}"
+        for name in wanted
+        if name not in GOOGLE_JOBS
+    ]
     if problems:
         raise SyncError("Refused, nothing was changed:\n  " + "\n  ".join(problems))
     return wanted
@@ -859,17 +867,21 @@ def build_sync_command(
 def print_overview(base_url: str) -> None:
     """Every scheduled job, and whether it may move to Google."""
     known = _catalogue()
-    print("Ready for Google (name them with --jobs):")
-    for job_id, plan in GOOGLE_JOBS.items():
-        note = f"  WAITS: {plan.waits_for}" if plan.waits_for else ""
-        print(f"  {job_id} ({plan.schedule} {DEFAULT_TIME_ZONE}){note}")
-        print(f"      {known[job_id].build_uri(base_url)}")
+    print("Ready for Google (name them with --jobs, or take a --group):")
+    for group in group_names():
+        print(f" {group}")
+        for job_id, plan in GOOGLE_JOBS.items():
+            if plan.group != group:
+                continue
+            note = f"  ends when {plan.replaced_by} runs" if plan.replaced_by else ""
+            print(f"  {job_id} ({plan.schedule} {DEFAULT_TIME_ZONE}){note}")
+            print(f"      {known[job_id].build_uri(base_url)}")
     print("\nStaying where they are:")
     for job_id, spec in known.items():
         if job_id not in GOOGLE_JOBS:
             print(f"  {job_id} ({spec.schedule} {DEFAULT_TIME_ZONE})")
             print(f"      {spec.build_uri(base_url)}")
-            print(f"      {LEFT_ON_GITHUB.get(job_id, _NO_PLAN)}")
+            print(f"      {LEFT_ON_GITHUB[job_id]}")
     print("\nNothing was changed.")
 
 
@@ -878,14 +890,30 @@ def sync_jobs(
     *,
     action: str = "sync",
     apply: bool = False,
-    release: str = "",
     project: str = DEFAULT_PROJECT,
     location: str = DEFAULT_LOCATION,
     base_url: str = DEFAULT_BASE_URL,
     service_account: str = DEFAULT_SERVICE_ACCOUNT,
 ) -> None:
-    """Create/update (``sync``), ``pause``, ``resume`` or ``delete`` named jobs."""
-    job_ids = pick_jobs(names, release=release, creating=action in ("sync", "resume"))
+    """Create/update (``sync``), ``pause``, ``resume`` or ``delete`` named jobs.
+
+    A new job is paused as soon as it is created. An update leaves a job
+    running or paused, as it was.
+    """
+
+    def simple(verb: str, job_id: str) -> list[str]:
+        return [
+            "gcloud",
+            "scheduler",
+            "jobs",
+            verb,
+            job_id,
+            f"--location={location}",
+            f"--project={project}",
+            "--quiet",
+        ]
+
+    job_ids = pick_jobs(names)
     mode = "APPLY" if apply else "DRY-RUN"
     print(f"Cloud Scheduler {action} [{mode}] project={project} location={location}")
     readable = True
@@ -902,38 +930,55 @@ def sync_jobs(
     for job_id in job_ids:
         if action == "sync":
             verb = "update" if job_id in existing else "create"
-            cmd = build_sync_command(
-                job_id,
-                action=verb,
-                project=project,
-                location=location,
-                base_url=base_url,
-                service_account=service_account,
-            )
+            cmds = [
+                build_sync_command(
+                    job_id,
+                    action=verb,
+                    project=project,
+                    location=location,
+                    base_url=base_url,
+                    service_account=service_account,
+                )
+            ]
+            if verb == "create":  # gcloud cannot create a job paused
+                cmds.append(simple("pause", job_id))
         elif readable and job_id not in existing:
             print(f"[SKIP] {job_id}: not on Google")
             continue
         else:
             verb = action
-            cmd = [
-                "gcloud",
-                "scheduler",
-                "jobs",
-                action,
-                job_id,
-                f"--location={location}",
-                f"--project={project}",
-                "--quiet",
-            ]
+            cmds = [simple(action, job_id)]
         state = f" (now {existing[job_id]})" if existing.get(job_id) else ""
         print(f"[{verb.upper()}] {job_id}{state}")
-        print(f"  + {shlex.join(cmd)}")
+        for cmd in cmds:
+            print(f"  + {shlex.join(cmd)}")
         if apply:
-            _run_gcloud(cmd)
+            _run_gcloud(cmds[0])
+            for cmd in cmds[1:]:
+                try:
+                    _run_gcloud(cmd)
+                except SyncError as exc:
+                    raise SyncError(
+                        f"{job_id} was created but NOT paused, so it runs on its schedule. "
+                        f"Pause it: --jobs {job_id} --pause --apply\n{exc}"
+                    ) from exc
+        if verb == "create":
+            print(f"  new jobs start paused; to start it: --jobs {job_id} --resume --apply")
         done += 1
 
     outcome = "done" if apply else "would run; nothing was changed"
     print(f"Summary [{mode}]: {done} of {len(job_ids)} {outcome}")
+    if action not in ("pause", "delete"):
+        return
+    for job_id, plan in GOOGLE_JOBS.items():
+        if plan.replaced_by not in job_ids or existing.get(job_id) == "ENABLED":
+            continue
+        # Its work was the replaced job's, which must start again.
+        print(f"NEXT: {plan.replaced_by} also did the work of {job_id}. Start that one now:")
+        script = "  python3 scripts/sync_cloud_scheduler.py"
+        if job_id not in existing:
+            print(f"{script} --jobs {job_id} --apply")
+        print(f"{script} --jobs {job_id} --resume --apply")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -943,7 +988,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--jobs",
         default="",
-        help="Comma-separated job names. Without it, print the overview and stop.",
+        help="Comma-separated job names. Without names or a group, print the overview.",
+    )
+    parser.add_argument(
+        "--group",
+        default="",
+        choices=["", *group_names()],
+        help="One group of planned jobs, instead of --jobs.",
     )
     action = parser.add_mutually_exclusive_group()
     for name, text in (
@@ -959,11 +1010,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dry-run", action="store_true", help="Print the commands only (default)."
     )
     mode.add_argument("--apply", action="store_true", help="Run the commands.")
-    parser.add_argument(
-        "--release",
-        default="",
-        help="Named jobs whose waiting condition has been met.",
-    )
     parser.add_argument("--project", default=DEFAULT_PROJECT)
     parser.add_argument("--location", default=DEFAULT_LOCATION)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
@@ -973,22 +1019,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Account Google signs as; the server must be set to accept it.",
     )
     args = parser.parse_args(argv)
-    if not args.jobs.strip() and (args.apply or args.action or args.release):
-        parser.error("--apply, --pause, --resume, --delete and --release need --jobs")
+    if args.jobs.strip() and args.group:
+        parser.error("Use --jobs or --group, not both")
+    if not (args.jobs.strip() or args.group) and (args.apply or args.action):
+        parser.error("--apply, --pause, --resume and --delete need --jobs or --group")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.jobs.strip():
+    action = args.action or "sync"
+    if not (args.jobs.strip() or args.group):
         print_overview(args.base_url)
         return 0
     try:
+        names = args.jobs or jobs_in_group(args.group, creating=action in ("sync", "resume"))
         sync_jobs(
-            args.jobs,
-            action=args.action or "sync",
+            names,
+            action=action,
             apply=args.apply,
-            release=args.release,
             project=args.project,
             location=args.location,
             base_url=args.base_url,

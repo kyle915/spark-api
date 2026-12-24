@@ -23,6 +23,7 @@ from recaps.models import (
     Recap,
     RecapSection,
 )
+from utils.abuse.models import AuditLogEntry
 from utils.tests.recap_answers import add_signal_answer
 
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=_tz.utc)
@@ -884,6 +885,7 @@ class TestWeeklyRunSurvivesOneBrand(_ExecSummaryFixtures):
         self.second = self.create_tenant(name="Second Brand")
         self.broken: set[tuple[int, bool]] = set()
         self.refused: set[str] = set()
+        self.unsure: set[str] = set()
 
     def _run(self, *args, recipients=None):
         """``(addresses emailed, error)`` for one weekly run."""
@@ -906,6 +908,10 @@ class TestWeeklyRunSurvivesOneBrand(_ExecSummaryFixtures):
             if mailer.summary.tenant_name in self.refused:
                 return False
             sent.extend((mailer.summary.tenant_name, to) for to in mailer.to_emails)
+            if mailer.summary.tenant_name in self.unsure:
+                no_answer = TimeoutError("no answer")
+                setattr(no_answer, "may_have_gone_out", True)
+                raise no_answer
             return True
 
         with mock.patch(f"{command}.build_executive_summary", side_effect=pinned), mock.patch(
@@ -955,6 +961,19 @@ class TestWeeklyRunSurvivesOneBrand(_ExecSummaryFixtures):
 
         self.refused = set()
         assert {brand for brand, _to in self._run()[0]} == {"Second Brand"}
+
+    def test_an_email_without_an_answer_is_sent_again_as_the_same_one(self):
+        self.unsure = {"Second Brand"}
+        sent, error = self._run()
+        assert len(sent) == 4
+        assert "Second Brand" in error  # so staff hear about it
+
+        entries = AuditLogEntry.objects.filter(tenant_id=self.second.id).order_by("pk")
+        first = [e.params["message"] for e in entries.all()]
+        self.unsure = set()
+        assert {brand for brand, _to in self._run()[0]} == {"Second Brand"}
+        assert [e.params["message"] for e in entries.all()] == first
+        assert self._run() == ([], "")
 
     def test_a_dry_run_records_nothing_and_to_always_sends(self):
         assert self._run("--dry-run") == ([], "")

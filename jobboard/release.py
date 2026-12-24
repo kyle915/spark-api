@@ -28,7 +28,7 @@ from django.db import transaction
 from django.utils import timezone
 from django.utils.html import escape
 
-from ambassadors.models import AmbassadorEvent, Attendance, OpenShift
+from ambassadors.models import Ambassador, AmbassadorEvent, Attendance, OpenShift
 from events.envelopes import _admin_request_url
 from events.event_confirmations import (
     CONFIRMATION_FROM_EMAIL,
@@ -107,6 +107,15 @@ class ReleaseTarget:
         return None
 
 
+class _SameLinkSigner(signing.TimestampSigner):
+    """The same shift always gets the same link, so an email that is sent again
+    keeps its words (utils.send_once). Nothing reads the time in it: a link ends
+    ``RELEASE_TOKEN_GRACE_AFTER_SHIFT`` after the shift."""
+
+    def timestamp(self) -> str:
+        return signing.b62_encode(0)
+
+
 def make_shift_release_token(
     *,
     booking: JobBoardBooking | None = None,
@@ -119,7 +128,7 @@ def make_shift_release_token(
         payload["c"] = str(confirmation.uuid)
     if not payload:
         return ""
-    return signing.dumps(payload, salt=RELEASE_TOKEN_SALT)
+    return _SameLinkSigner(salt=RELEASE_TOKEN_SALT).sign_object(payload)
 
 
 def _board_token_for_tenant(tenant) -> str:
@@ -617,6 +626,10 @@ def _dispatch_urgent_escalation(target: ReleaseTarget, reason: str, hours_until:
     )
 
 
+def user_of(ambassador_id: int | None):
+    return Ambassador.objects.filter(pk=ambassador_id).values_list("user_id", flat=True)
+
+
 def execute_shift_release(
     release_token: str,
     *,
@@ -740,13 +753,12 @@ def execute_shift_release(
         open_shift_id: int | None = None
         if target.event is not None:
             spot_reopened = True
-            released_user = None
-            if target.booking and target.booking.ambassador and target.booking.ambassador.user_id:
-                released_user = target.booking.ambassador.user
+            # A shift that was not booked on the board has no booking row here.
+            released_by_id = user_of(amb_id).first()
             try:
                 os_row = OpenShift.objects.create(
                     event=target.event,
-                    released_by=released_user,
+                    released_by_id=released_by_id,
                 )
                 open_shift_id = os_row.id
             except Exception:  # noqa: BLE001

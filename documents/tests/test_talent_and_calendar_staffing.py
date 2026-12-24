@@ -491,7 +491,7 @@ def test_send_bulk_readiness_nudge_suppression_ready_skip_cap_and_audit():
     sent_emails: list[tuple[str, str, str]] = []
     sent_sms: list[tuple[str, str]] = []
 
-    def _fake_email(to_email, subject, body, *, context="document_expiry"):
+    def _fake_email(to_email, subject, body, *, context="document_expiry", nudge=None):
         sent_emails.append((to_email, subject, body))
         return True
 
@@ -589,7 +589,8 @@ def test_send_bulk_readiness_nudge_suppression_ready_skip_cap_and_audit():
         assert sent_emails[0][0] == "alex@ba.test"
         assert "Independent Contractor Agreement (ICA)" in sent_emails[0][2]
         assert "Wingspan payout setup / W-9" in sent_emails[0][2]
-        assert "/onboarding" in sent_emails[0][2]
+        assert "Text 775-406-0435" in sent_emails[0][2]
+        assert "/onboarding" not in sent_emails[0][2]
         assert "/training/LD-CERT" in sent_emails[0][2]
 
         assert len(sent_sms) == 1

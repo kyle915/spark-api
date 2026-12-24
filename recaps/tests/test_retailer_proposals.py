@@ -6,11 +6,13 @@ from unittest import mock
 
 from asgiref.sync import sync_to_async
 from django.core.management import call_command
+from django.test import Client
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events.models import Retailer, SheetShift
 from recaps import models as recap_models
 from recaps import retailer_proposals as rp
+from utils.ai_text import AiUnavailable
 
 CUSTOM_RECAP_QUERY = """
 query Q($id: ID!) {
@@ -134,6 +136,103 @@ class TestRetailerProposals(AmbassadorsGraphQLTestCase):
         assert row.status == "pending" and row.source == "ai"
         assert row.proposed_name == "Kroger" and row.retailer_id == self.kroger.id
         assert row.confidence == "medium"
+
+    def _hourly_run(self, *, maps=200, ai=None):
+        """The scheduled run, with what Google Maps and the model answer."""
+        reply = mock.Mock(status_code=maps, json=lambda: {"places": []})
+        with (
+            mock.patch("utils.map_matching._google_maps_api_key", return_value="key"),
+            mock.patch("requests.post", return_value=reply),
+            mock.patch("utils.ai_text.generate_json", side_effect=ai) as model,
+        ):
+            answer = Client().post(
+                "/internal/cron/propose-recap-retailers?dry_run=false&limit=25",
+                headers={"X-Cron-Secret": "key"},
+            )
+        return answer.status_code, model.call_count
+
+    @staticmethod
+    def _names_a_store(*_args, **_kwargs):
+        return {"retailer": "Kroger", "confidence": "low", "reason": "Named."}
+
+    def _more_events(self, count):
+        for n in range(count):
+            when = self.event.date - timedelta(days=n + 1)
+            event = self.create_event(
+                name=f"Sampling {n}", tenant=self.tenant, date=when, start_time=when,
+                end_time=when + timedelta(hours=4),
+            )
+            recap_models.CustomRecap.objects.create(
+                name="Recap", event=event, tenant=self.tenant,
+                custom_recap_template=self.template, submitted_at=when,
+                created_by=self.system_user, updated_by=self.system_user,
+            )
+
+    @pytest.mark.parametrize(
+        "error,status",
+        [
+            (AiUnavailable("Daily AI spend cap exceeded"), 200),
+            (AiUnavailable("no credits", code="insufficient_quota"), 500),
+            (AiUnavailable("down", retryable=True), 500),
+        ],
+    )
+    def test_an_event_waits_while_the_model_is_out(self, settings, error, status):
+        settings.INTERNAL_CRON_SECRET = settings.OPENAI_API_KEY = "key"
+        self._recap()
+        assert self._hourly_run(ai=error) == (status, 1)
+        assert not recap_models.RetailerProposal.objects.exists()
+        assert self._hourly_run(ai=self._names_a_store) == (200, 1)
+        assert recap_models.RetailerProposal.objects.get().proposed_name == "Kroger"
+
+    def test_an_event_waits_when_google_maps_does_not_answer(self, settings):
+        settings.INTERNAL_CRON_SECRET = settings.OPENAI_API_KEY = "key"
+        self._recap()
+        nothing = {"retailer": None, "confidence": "low", "reason": ""}
+        assert self._hourly_run(maps=503, ai=lambda *a, **k: nothing)[0] == 500
+        assert not recap_models.RetailerProposal.objects.exists()
+        # What the model reads from the text is still used.
+        assert self._hourly_run(maps=503, ai=self._names_a_store)[0] == 200
+        assert recap_models.RetailerProposal.objects.get().proposed_name == "Kroger"
+
+    def test_an_event_waits_while_no_model_is_set_up(self, settings):
+        settings.INTERNAL_CRON_SECRET = "key"
+        settings.OPENAI_API_KEY = ""
+        self._recap()
+        assert self._hourly_run(ai=AiUnavailable("OpenAI is not configured"))[0] == 500
+        assert not recap_models.RetailerProposal.objects.exists()
+
+    # 400: a refused key, or an address Google will never take.
+    @pytest.mark.parametrize("maps", [400, 403])
+    def test_a_lookup_google_refuses_is_not_repeated(self, settings, maps):
+        settings.INTERNAL_CRON_SECRET = settings.OPENAI_API_KEY = "key"
+        self._recap()
+        nothing = {"retailer": None, "confidence": "low", "reason": ""}
+        assert self._hourly_run(maps=maps, ai=lambda *a, **k: nothing)[0] == 200
+        assert recap_models.RetailerProposal.objects.get().status == "none"
+
+    def test_a_run_ends_early_when_the_model_is_out(self, settings):
+        settings.INTERNAL_CRON_SECRET = settings.OPENAI_API_KEY = "key"
+        self._recap()
+        self._more_events(5)
+        assert self._hourly_run(ai=AiUnavailable("Daily AI spend cap exceeded")) == (200, 1)
+        assert self._hourly_run(ai=AiUnavailable("down", retryable=True)) == (500, 3)
+
+    def test_an_event_that_breaks_is_not_tried_every_hour(self, settings):
+        settings.INTERNAL_CRON_SECRET = settings.OPENAI_API_KEY = "key"
+        self._recap()
+        self._more_events(1)
+        real = rp.gather_evidence
+
+        def breaks(event):
+            if event.id == self.event.id:
+                raise ValueError("boom")
+            return real(event)
+
+        with mock.patch.object(rp, "gather_evidence", breaks):
+            assert self._hourly_run(ai=self._names_a_store) == (500, 1)
+            assert self._hourly_run(ai=self._names_a_store) == (200, 0)
+        broken = recap_models.RetailerProposal.objects.get(event=self.event)
+        assert broken.status == "none" and "ValueError" in broken.reason
 
     def test_places_status_reports_a_refused_key_without_printing_it(self):
         class _Resp:

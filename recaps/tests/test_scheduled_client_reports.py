@@ -39,6 +39,7 @@ from unittest import mock
 
 import pytest
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.utils import timezone
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
@@ -46,6 +47,7 @@ from events import models as event_models
 from recaps import client_report
 from recaps import models as recap_models
 from tenants.management.commands import send_scheduled_client_reports as cmd_mod
+from utils.abuse.models import AuditLogEntry
 
 
 def _at(year: int, month: int, day: int = 10):
@@ -85,6 +87,8 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             recap_recipient_emails="brand@liquiddeath.com",
         )
 
+        self._clients_since(_at(2026, 1))
+
         # Seed May-2026 (the prior complete month) activity for the enabled
         # tenant so the PDF + command have real numbers to report.
         self._recap_in(
@@ -97,6 +101,9 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
         )
 
     # -- fixture helpers ------------------------------------------------
+
+    def _clients_since(self, when):
+        type(self.enabled_tenant).objects.update(created_at=when)
 
     def _product(self, tenant, name: str):
         product_type = event_models.ProductType.objects.create(
@@ -233,7 +240,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
         ), mock.patch.object(
             cmd_mod.ClientMonthlyReportMailer, "__init__", _spy_init
         ), mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_scheduled_client_reports")
 
@@ -272,7 +279,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             cmd_mod, "build_client_monthly_report_pdf",
             return_value=b"%PDF",
         ) as mock_build, mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_scheduled_client_reports")
 
@@ -294,7 +301,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             cmd_mod, "build_client_monthly_report_pdf",
             return_value=b"%PDF",
         ) as mock_build, mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_scheduled_client_reports")
 
@@ -312,7 +319,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             cmd_mod, "build_client_monthly_report_pdf",
             return_value=b"%PDF-1.7 fake",
         ) as mock_build, mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
             call_command("send_scheduled_client_reports", "--dry-run")
 
@@ -336,7 +343,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             cmd_mod, "build_client_monthly_report_pdf",
             return_value=b"%PDF",
         ) as mock_build, mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ):
             call_command("send_scheduled_client_reports")
 
@@ -354,7 +361,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             cmd_mod, "build_client_monthly_report_pdf",
             return_value=b"%PDF",
         ) as mock_build, mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ):
             call_command("send_scheduled_client_reports", "--month", "2026-03")
 
@@ -372,6 +379,7 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             scheduled_report_enabled=True,
             recap_recipient_emails="client@borjomi.com",
         )
+        self._clients_since(_at(2026, 1))
 
         def _build(tenant_id, year, month, **kwargs):
             if tenant_id == self.enabled_tenant.id:
@@ -383,14 +391,103 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
         ), mock.patch.object(
             cmd_mod, "build_client_monthly_report_pdf", side_effect=_build
         ), mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ) as mock_send:
-            call_command("send_scheduled_client_reports")
+            with pytest.raises(CommandError, match=str(self.enabled_tenant.id)):
+                call_command("send_scheduled_client_reports")
 
-        # Only the healthy tenant (Borjomi) was emailed; the failure was
-        # swallowed, not raised.
+        # Only the healthy tenant (Borjomi) was emailed. The run still ends in
+        # an error that names the other one, so it is started again.
         assert mock_send.call_count == 1
         assert other.scheduled_report_recipients() == ["client@borjomi.com"]
+
+        # The second try sends the one that failed, and only that one.
+        assert [m.tenant_name for m in self._run()] == ["Girl Beer"]
+
+    # -- command: once per brand per month --------------------------------
+
+    def _run(self, *args, answer=True, now=_FAKE_NOW):
+        """Run the command; return the mailers whose email was handed over."""
+        handed_over = []
+
+        def _send_now(mailer):
+            handed_over.append(mailer)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(
+            cmd_mod.timezone, "now", return_value=now
+        ), mock.patch.object(
+            cmd_mod, "build_client_monthly_report_pdf", return_value=b"%PDF"
+        ), mock.patch.object(
+            cmd_mod.ClientMonthlyReportMailer, "send_now", _send_now
+        ):
+            call_command("send_scheduled_client_reports", *args)
+        return handed_over
+
+    def test_a_second_run_sends_nothing(self):
+        assert len(self._run()) == 1
+        assert self._run() == []
+        # Hours or days late is still the same month's report.
+        assert self._run(now=_FAKE_NOW + datetime.timedelta(days=10)) == []
+        # The next month is a new report.
+        assert len(self._run(now=_FAKE_NOW + datetime.timedelta(days=30))) == 1
+
+    def test_a_refused_report_is_sent_by_the_next_run(self):
+        with pytest.raises(CommandError):
+            self._run(answer=False)
+        assert len(self._run()) == 1
+
+    def test_a_report_without_an_answer_is_sent_again_as_the_same_one(self):
+        lost = TimeoutError("no answer")
+        setattr(lost, "may_have_gone_out", True)
+        with pytest.raises(CommandError, match="may have gone out.*Start the job again"):
+            self._run(answer=lost)
+        [entry] = AuditLogEntry.objects.filter(kind=cmd_mod.SENT_KIND)
+        assert entry.params["unsure_since"]
+        first = entry.params["message"]
+        assert len(self._run()) == 1
+        entry.refresh_from_db()
+        assert entry.params["message"] == first  # so nobody gets a second copy
+        assert self._run() == []
+
+    def test_a_month_is_not_sent_before_it_is_over(self):
+        the_1st_here = datetime.datetime(2026, 7, 1, 7, 30, tzinfo=datetime.UTC)
+        june = ("--month", "2026-06")
+        for now in (_FAKE_NOW, the_1st_here - datetime.timedelta(hours=1)):
+            with pytest.raises(CommandError, match="not over"):
+                self._run(*june, now=now)
+            assert self._run(*june, "--dry-run", now=now) == []
+        # So the scheduled run on the 1st still has it to send.
+        assert [m.period_label for m in self._run(now=the_1st_here)] == ["Jun 2026"]
+
+    def test_the_month_ends_when_it_ends_here(self):
+        still_may_31_here = datetime.datetime(2026, 6, 1, 2, tzinfo=datetime.UTC)
+        assert cmd_mod._prior_complete_month(still_may_31_here) == (2026, 4)
+
+    def test_a_brand_that_joined_after_the_month_gets_no_empty_report(self):
+        self._clients_since(_at(2026, 6, 1))
+        # Its May shift was brought in later. April has nothing.
+        event_models.Event.objects.update(date=_at(2026, 5))
+        assert self._run("--month", "2026-04") == []
+        assert len(self._run()) == 1
+        # A client that was here all along still hears about a quiet month.
+        self._clients_since(_at(2026, 1))
+        assert len(self._run("--month", "2026-04")) == 1
+
+    def test_a_person_can_send_a_report_again(self):
+        self._run()
+        with pytest.raises(CommandError, match="requires --tenant"):
+            self._run("--resend")
+        again = self._run("--resend", "--tenant", str(self.enabled_tenant.id))
+        assert [m.tenant_name for m in again] == ["Girl Beer"]
+        # The next scheduled run still knows it went out.
+        assert self._run() == []
+
+    def test_dry_run_writes_nothing_down(self):
+        assert self._run("--dry-run") == []
+        assert len(self._run()) == 1
 
 
 @pytest.mark.django_db(transaction=True)
@@ -415,6 +512,7 @@ class TestPersonalReportSubscriptions(AmbassadorsGraphQLTestCase):
             scheduled_report_enabled=True,
             recap_recipient_emails="Boss@Listed.com",
         )
+        type(self.brand).objects.update(created_at=_at(2026, 1))
         self.member = self.create_user(
             username="member@sub.com", email="member@sub.com",
             role=self.roles["client"],
@@ -442,7 +540,7 @@ class TestPersonalReportSubscriptions(AmbassadorsGraphQLTestCase):
         ), mock.patch.object(
             cmd_mod.ClientMonthlyReportMailer, "__init__", _spy_init
         ), mock.patch.object(
-            cmd_mod.ClientMonthlyReportMailer, "send", autospec=True
+            cmd_mod.ClientMonthlyReportMailer, "send_now", autospec=True, return_value=True
         ):
             call_command("send_scheduled_client_reports")
         return {m.tenant_name: m.recipients for m in sent}

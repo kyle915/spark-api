@@ -34,7 +34,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from events import geocoding
 from events.map_points import event_map_point_details
@@ -53,6 +53,12 @@ class Command(BaseCommand):
         parser.add_argument("--tenant", type=int, default=None, help="Only this tenant id.")
         parser.add_argument(
             "--limit", type=int, default=300, help="Most requests to look up in one run."
+        )
+        parser.add_argument(
+            "--max-seconds",
+            type=int,
+            default=300,
+            help="Start no other lookup after this long. 0 = no limit.",
         )
         parser.add_argument(
             "--sleep",
@@ -321,8 +327,9 @@ class Command(BaseCommand):
         limit = max(0, int(opts.get("limit") or 0))
         pause = max(0.0, float(opts.get("sleep") or 0.0))
         verbose = bool(opts.get("verbose_ids"))
+        budget = max(0, int(opts.get("max_seconds") or 0))
+        started = time.monotonic()
 
-        self.stdout.write(geocoding.geocoding_status())
         self.stdout.write(
             ("APPLY" if apply else "DRY RUN — nothing is looked up or stored")
             + (f", tenant {tenant_id}" if tenant_id else ", all tenants")
@@ -356,6 +363,8 @@ class Command(BaseCommand):
 
         reusable_ev = [(e, d, c) for e, d, c in ev_todo if d in known]
         lookup_ev = [(e, d, c) for e, d, c in ev_todo if d not in known]
+        if lookup_req or lookup_ev:  # the check is itself a paid lookup
+            self.stdout.write(geocoding.geocoding_status())
         if ev_tally["total"]:
             ev_distinct = len({d for _e, d, _c in lookup_ev})
             self.stdout.write(
@@ -402,7 +411,8 @@ class Command(BaseCommand):
                 else f"event {obj.pk} tenant {obj.tenant_id}"
             )
             in_known = digest in known
-            if not in_known and (stopped or lookups >= limit):
+            out_of_time = budget and time.monotonic() - started > budget
+            if not in_known and (stopped or out_of_time or lookups >= limit):
                 failed += 1 if stopped else 0
                 continue
             if not in_known and lookups and pause:
@@ -462,6 +472,8 @@ class Command(BaseCommand):
             + (f" (stopped: {stopped})" if stopped else "")
             + "."
         )
+        if stopped:
+            raise CommandError(stopped)
 
     @staticmethod
     def _store(request, digest, status, lat, lng) -> None:

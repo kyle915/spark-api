@@ -295,6 +295,8 @@ def test_send_queued_finalizes_when_confirmation_already_mailed():
     ) as find, patch(
         "events.sheet_event_confirmations.write_row_status"
     ) as write, patch(
+        "events.event_confirmations.booked_email_unsure", return_value=False
+    ), patch(
         "events.sheet_event_confirmations._create_and_send"
     ) as create:
         result = send_from_sheet_row(payload)
@@ -338,6 +340,8 @@ def test_blank_status_stamps_exact_mailed_shift_without_another_email():
     ) as find, patch(
         "events.sheet_event_confirmations.write_row_status"
     ) as write, patch(
+        "events.event_confirmations.booked_email_unsure", return_value=False
+    ), patch(
         "events.sheet_event_confirmations._create_and_send"
     ) as create:
         result = send_from_sheet_row(payload)

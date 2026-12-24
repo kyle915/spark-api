@@ -10,6 +10,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from ambassadors.models import Ambassador
@@ -21,6 +22,9 @@ from ambassadors.payable_mileage import (
 from events.models import Event, Product
 from inventory.models import DemoKitCustody, InventoryMovement, StorageStockItem
 from tenants.models import Tenant
+from utils.db import write_through_a_drop
+from utils.mailer import may_have_gone_out
+from utils.send_once import claim, ops_day, release
 
 logger = logging.getLogger(__name__)
 
@@ -156,22 +160,53 @@ def _send_low_stock_alert(item: StorageStockItem) -> bool:
                     to_emails=recipients,
                 )
 
-        sent = bool(_LowStockMailer().send())
-        if sent:
-            StorageStockItem.objects.filter(pk=item.pk).update(
-                last_low_stock_alert_at=now
-            )
-            item.last_low_stock_alert_at = now
+        # Stamped before it is sent, so two runs cannot both send it.
+        before = item.last_low_stock_alert_at
+        mine = StorageStockItem.objects.filter(
+            Q(last_low_stock_alert_at__isnull=True)
+            | Q(last_low_stock_alert_at__lte=now - LOW_STOCK_ALERT_COOLDOWN),
+            pk=item.pk,
+        ).update(last_low_stock_alert_at=now)
+        if not mine:
+            return False
+        sent = False
+        try:
+            sent = bool(_LowStockMailer().send_now())
+        except Exception as exc:
+            sent = may_have_gone_out(exc)
+            raise
+        finally:
+            if sent:
+                item.last_low_stock_alert_at = now
+            else:
+                write_through_a_drop(
+                    StorageStockItem.objects.filter(
+                        pk=item.pk, last_low_stock_alert_at=now
+                    ).update,
+                    last_low_stock_alert_at=before,
+                )
         return sent
     except Exception:  # noqa: BLE001
         logger.warning("low stock email skipped stock_item=%s", item.id, exc_info=True)
         return False
 
 
-def _send_kit_return_notice(kit: DemoKitCustody) -> bool:
-    """Fail-open email + SMS nudge to the BA holding a kit when return is requested."""
+def _send_kit_return_notice(kit: DemoKitCustody, *, again: bool = True) -> bool:
+    """Fail-open email + SMS nudge to the BA holding a kit when return is requested.
+
+    True when one of the two went out, or may have. The daily reminder passes
+    ``again=False``: it stays quiet for a kit whose holder heard from us today.
+    """
     amb = kit.ambassador
     if amb is None:
+        return False
+    notice = claim(
+        "kit_return",
+        f"{kit.pk}:{amb.pk}:{ops_day().isoformat()}",
+        tenant_id=getattr(kit, "tenant_id", None),
+        again=again,
+    )
+    if notice is None:
         return False
     brand = getattr(kit.tenant, "name", "Spark")
     ba_name = _ambassador_name(amb)
@@ -196,9 +231,10 @@ def _send_kit_return_notice(kit: DemoKitCustody) -> bool:
                 def envelope(self) -> Envelope:
                     return Envelope(subject=subject, html=html, to_emails=[email])
 
-            if _KitReturnMailer().send():
+            if _KitReturnMailer().send_now():
                 sent_any = True
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            sent_any = may_have_gone_out(exc)
             logger.warning("kit return email skipped kit=%s", kit.id, exc_info=True)
 
     phone = (getattr(amb, "phone", "") or "").strip()
@@ -208,6 +244,7 @@ def _send_kit_return_notice(kit: DemoKitCustody) -> bool:
                 normalize_us_phone,
                 send_quo_sms,
                 sms_configured,
+                text_may_have_gone_out,
             )
             from utils.outbound import block_if_suppressed
 
@@ -217,11 +254,17 @@ def _send_kit_return_notice(kit: DemoKitCustody) -> bool:
                     f"Ignite Ops: Please return your {brand} demo kit ({kit.kit_code}){due_txt}. "
                     f"Reply if you need a return label. Reply STOP to opt out."
                 )
-                send_quo_sms(to=to, body=body)
+                try:
+                    send_quo_sms(to=to, body=body)
+                except Exception as exc:
+                    sent_any = sent_any or text_may_have_gone_out(exc)
+                    raise
                 sent_any = True
         except Exception:  # noqa: BLE001
             logger.warning("kit return SMS skipped kit=%s", kit.id, exc_info=True)
 
+    if not sent_any:
+        release(notice, "Neither the email nor the text went out.")
     return sent_any
 
 
@@ -1049,7 +1092,8 @@ def decrement_stock_for_case_drop(req) -> int:
 def send_overdue_kit_return_reminders(
     *, days_ahead: int = 0, dry_run: bool = False
 ) -> dict[str, int]:
-    """Notify BAs holding demo kits whose `return_due_at` is past due (or due within `days_ahead`)."""
+    """Notify BAs holding demo kits whose `return_due_at` is past due (or due within
+    `days_ahead`), at most once a day per kit."""
     today = timezone.localdate()
     cutoff = today + timedelta(days=max(0, int(days_ahead)))
     kits = list(
@@ -1067,7 +1111,7 @@ def send_overdue_kit_return_reminders(
         if dry_run:
             notified += 1
             continue
-        if _send_kit_return_notice(kit):
+        if _send_kit_return_notice(kit, again=False):
             notified += 1
     return {"checked": len(kits), "notified": notified}
 

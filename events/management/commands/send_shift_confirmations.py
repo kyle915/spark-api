@@ -15,9 +15,15 @@ Phase A — confirmation request (~T-24h):
       Quo SMS is configured), with a signed 1-tap confirm link, and/or
     * Confirmation email (via the house Resend/mailpit Mailer) with
       1-tap "Confirm Shift" and "Need to Release" links.
-  Deduped via `confirmation_requested_at` — stamped whenever ANY channel
-  (push, SMS, or email) succeeds so web/SMS BAs are never skipped. BAs
-  with no reachable channel stay unstamped; Phase B still watches them.
+  Somebody who already checked in is not asked.
+  Deduped via `confirmation_requested_at` — stamped just before the BA is
+  asked, so two runs cannot both ask, and taken back when no channel
+  (push, SMS, or email) got through, so the next run asks. That includes a
+  message without a clear answer from the text or mail service: the next run
+  looks for the text in Quo first, and gives the mail service the same email
+  again, so neither arrives twice. BAs with no reachable channel stay
+  unstamped; Phase B still watches them.
+  A shift that moved to a later day is asked about again.
 
 Phase B — unconfirmed alert (morning-of):
   For every approved row whose event starts within `--alert-hours`
@@ -25,7 +31,8 @@ Phase B — unconfirmed alert (morning-of):
   proving the BA is already on site — email the Ignite team ONE digest
   ("these BAs never confirmed today's shifts") so they can chase or
   grab a backup from staffing suggestions while there's still time.
-  Deduped via unconfirmed_alerted_at. Rows asked less than an hour ago
+  Deduped via unconfirmed_alerted_at, stamped and taken back the same
+  way. Rows asked less than an hour ago
   get a grace period before alerting (a late booking shouldn't page
   admins seconds after the BA was first asked).
 
@@ -50,13 +57,45 @@ import logging
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand
+from django.db.models import F, Q
 from django.utils import timezone
+
+from events.cancelled import active_event_q
 
 logger = logging.getLogger(__name__)
 
 # Don't alert on a row the BA was only just asked about — give them a
 # beat to answer the push before paging the Ignite team.
 ALERT_GRACE = timedelta(hours=1)
+
+# Asked longer before the start than this: the shift has moved since, and the
+# question was about the old day. A run that asks further ahead (lead_hours)
+# adds this margin to it.
+OLD_QUESTION = timedelta(hours=36)
+OLD_QUESTION_MARGIN = timedelta(hours=10)
+
+
+def shifts_to_ask_about(now, lead_hours: int):
+    """Booked shifts that start soon, whose ambassador was not asked yet."""
+    from ambassadors.models import AmbassadorEvent
+
+    old = max(OLD_QUESTION, timedelta(hours=lead_hours) + OLD_QUESTION_MARGIN)
+    return (
+        AmbassadorEvent.objects.select_related(
+            "event", "event__tenant", "event__timezone", "event__retailer",
+            "ambassador", "ambassador__user",
+        )
+        .filter(
+            active_event_q(),
+            Q(confirmation_requested_at__isnull=True)
+            | Q(confirmation_requested_at__lt=F("event__start_time") - old),
+            is_approved=True,
+            event__isnull=False,
+            confirmed_at__isnull=True,
+            event__start_time__gt=now,
+            event__start_time__lte=now + timedelta(hours=lead_hours),
+        )
+    )
 
 
 class Command(BaseCommand):
@@ -96,18 +135,20 @@ class Command(BaseCommand):
             _record_opt_out,
             is_opt_out_error,
             normalize_us_phone,
+            quo_has_text,
             quo_says_opted_out,
             send_quo_sms,
             sms_configured,
         )
-        from events.cancelled import active_event_q
         from events.models import EventConfirmation
         from jobboard.models import JobBoardBooking
         from jobboard.release import shift_release_url_for
         from staffing.cascade import _email_configured
         from staffing.rescue import mint_shift_confirm_token, shift_confirm_url
+        from utils.db import write_through_a_drop
         from utils.mailer import is_placeholder_recipient_email
         from utils.mobile_app import mobile_app_enabled
+        from utils.send_once import until_answered
 
         lead_hours = max(1, int(opts["lead_hours"]))
         alert_hours = max(1, int(opts["alert_hours"]))
@@ -115,24 +156,17 @@ class Command(BaseCommand):
 
         now = timezone.now()
 
+        def not_there_yet(rows: list) -> list:
+            """Without the people a check-in already shows on site."""
+            on_site = set(
+                Attendance.objects.filter(
+                    event_id__in={r.event_id for r in rows}
+                ).values_list("ambassador_id", "event_id")
+            )
+            return [r for r in rows if (r.ambassador_id, r.event_id) not in on_site]
+
         # ---------- Phase A: confirmation requests ----------
-        window_end = now + timedelta(hours=lead_hours)
-        rosters = list(
-            AmbassadorEvent.objects
-            .select_related(
-                "event", "event__tenant", "event__timezone", "event__retailer",
-                "ambassador", "ambassador__user",
-            )
-            .filter(
-                active_event_q(),
-                is_approved=True,
-                event__isnull=False,
-                confirmation_requested_at__isnull=True,
-                confirmed_at__isnull=True,
-                event__start_time__gt=now,
-                event__start_time__lte=window_end,
-            )
-        )
+        rosters = not_there_yet(list(shifts_to_ask_about(now, lead_hours)))
 
         device_user_ids = set(
             PushDevice.objects.filter(is_active=True).values_list(
@@ -165,7 +199,7 @@ class Command(BaseCommand):
         email_ready = _email_configured()
 
         asked = 0
-        stamped_ids: list[int] = []
+        stamped = 0
         unreachable = 0
         failed = 0
         for r in rosters:
@@ -191,7 +225,9 @@ class Command(BaseCommand):
                 unreachable += 1
                 continue
 
-            token = mint_shift_confirm_token(r.id, r.ambassador_id)
+            token = mint_shift_confirm_token(
+                r.id, r.ambassador_id, at=r.event.start_time - timedelta(days=2)
+            )
             confirm_url = shift_confirm_url(token)
 
             release_url = ""
@@ -227,6 +263,15 @@ class Command(BaseCommand):
                     f"confirm={confirm_url}"
                 )
                 asked += 1
+                continue
+
+            # Another run may have asked, or the BA confirmed, since the list
+            # was read.
+            if not AmbassadorEvent.objects.filter(
+                pk=r.id,
+                confirmation_requested_at=r.confirmation_requested_at,
+                confirmed_at__isnull=True,
+            ).update(confirmation_requested_at=now, unconfirmed_alerted_at=None):
                 continue
 
             delivered = False
@@ -265,47 +310,39 @@ class Command(BaseCommand):
 
             # 2) Quo SMS channel (primary path for field/web BAs with phones)
             if can_sms and phone:
-                sms_opted_out = False
+                first_ask = r.event.start_time - timedelta(hours=lead_hours)
                 try:
+                    sms_body = self._compose_sms(
+                        r.event, ambassador=amb, confirm_url=confirm_url
+                    )
                     if quo_says_opted_out(phone):
                         _record_opt_out(amb)
-                        sms_opted_out = True
-                except Exception:
+                    elif quo_has_text(phone, sms_body, first_ask):
+                        delivered = True  # by an earlier run that got no answer
+                    else:
+                        send_quo_sms(to=phone, body=sms_body)
+                        delivered = True
+                except Exception as exc:
+                    # No text goes out while Quo cannot be read.
+                    if is_opt_out_error(exc):
+                        _record_opt_out(amb)
                     logger.warning(
-                        "shift confirmation quo opt-out check failed amb=%s event=%s",
+                        "shift confirmation SMS failed amb=%s event=%s",
                         r.ambassador_id, r.event_id,
                         exc_info=True,
                     )
-                    sms_opted_out = True  # hold SMS when STOP cannot be checked
-
-                if not sms_opted_out:
-                    try:
-                        sms_body = self._compose_sms(
-                            r.event,
-                            ambassador=amb,
-                            confirm_url=confirm_url,
-                        )
-                        send_quo_sms(to=phone, body=sms_body)
-                        delivered = True
-                    except Exception as exc:
-                        if is_opt_out_error(exc):
-                            _record_opt_out(amb)
-                        logger.warning(
-                            "shift confirmation SMS failed amb=%s event=%s",
-                            r.ambassador_id, r.event_id,
-                            exc_info=True,
-                        )
-                        had_failure = True
+                    had_failure = True
 
             # 3) Email channel with 1-tap Confirm Shift & Need to Release links
             if can_email:
                 try:
-                    sent = self._send_confirmation_email(
-                        r,
-                        to_email=email,
-                        confirm_url=confirm_url,
-                        release_url=release_url,
-                    )
+                    with until_answered("shift_confirm_email", str(r.id)):
+                        sent = self._send_confirmation_email(
+                            r,
+                            to_email=email,
+                            confirm_url=confirm_url,
+                            release_url=release_url,
+                        )
                     if sent:
                         delivered = True
                     else:
@@ -320,17 +357,16 @@ class Command(BaseCommand):
 
             if delivered:
                 asked += 1
-                stamped_ids.append(r.id)
-            elif had_failure:
+                stamped += 1
+                continue
+            write_through_a_drop(
+                AmbassadorEvent.objects.filter(pk=r.id).update,
+                confirmation_requested_at=r.confirmation_requested_at,
+            )
+            if had_failure:
                 failed += 1
             else:
                 unreachable += 1
-
-        # One bulk stamp so a second run in the same window can't re-ask.
-        if stamped_ids and not dry:
-            AmbassadorEvent.objects.filter(id__in=stamped_ids).update(
-                confirmation_requested_at=now
-            )
 
         # ---------- Phase B: morning-of unconfirmed alert ----------
         alert_end = now + timedelta(hours=alert_hours)
@@ -363,30 +399,30 @@ class Command(BaseCommand):
             or r.confirmation_requested_at <= grace_cut
         ]
 
-        # Drop anyone already proven on site by an attendance ping.
-        if at_risk:
-            on_site = set(
-                Attendance.objects.filter(
-                    event_id__in={r.event_id for r in at_risk}
-                ).values_list("ambassador_id", "event_id")
-            )
+        at_risk = not_there_yet(at_risk)
+
+        if not dry:
             at_risk = [
                 r for r in at_risk
-                if (r.ambassador_id, r.event_id) not in on_site
+                if AmbassadorEvent.objects.filter(
+                    pk=r.id, unconfirmed_alerted_at__isnull=True
+                ).update(unconfirmed_alerted_at=now)
             ]
-
         alerted = 0
         if at_risk:
-            if self._send_alert(at_risk, dry=dry):
+            with until_answered("unconfirmed_shifts_email", "staff"):
+                told = self._send_alert(at_risk, dry=dry)
+            if told:
                 alerted = len(at_risk)
-                if not dry:
-                    AmbassadorEvent.objects.filter(
-                        id__in=[r.id for r in at_risk]
-                    ).update(unconfirmed_alerted_at=now)
+            elif not dry:
+                write_through_a_drop(
+                    AmbassadorEvent.objects.filter(id__in=[r.id for r in at_risk]).update,
+                    unconfirmed_alerted_at=None,
+                )
 
         self.stdout.write(
             f"shift confirmations: asked {asked} "
-            f"({len(stamped_ids)} stamped, {unreachable} unreachable, "
+            f"({stamped} stamped, {unreachable} unreachable, "
             f"{failed} failed) of "
             f"{len(rosters)} in the {lead_hours}h window; alerted on "
             f"{alerted} unconfirmed row(s) in the {alert_hours}h window."
@@ -503,20 +539,21 @@ class Command(BaseCommand):
 
     def _send_alert(self, rows, *, dry: bool) -> bool:
         """One digest email to the Ignite team listing every unconfirmed
-        row, grouped by event. Returns True when the email actually went
-        out (so the caller stamps); dry-run logs and returns False.
-        Never raises — an SMTP hiccup must not kill Phase A's stamps."""
+        row, grouped by event. Returns True when the email went out (so the
+        caller keeps its stamps); dry-run logs and returns False. Never
+        raises."""
         from ambassadors.queries import _shift_time_labels
+        from utils.mailer import Envelope, Mailer
 
         try:
             from events.outbound_policy import apply_outbound_policy
-            from tenants.support import _resolve_ignite_recipients
+            from tenants.support import staff_recipients
 
             # Always run policy (tenant=None strips Torch suppress). Ignite
             # roll-up already went through policy; re-apply is idempotent and
             # covers mixed-brand digests without a Torch-row gate.
             recipients = apply_outbound_policy(
-                _resolve_ignite_recipients(),
+                staff_recipients(),
                 tenant=None,
                 kind="generic",
                 merge_internal=False,
@@ -549,9 +586,9 @@ class Command(BaseCommand):
                     em = (user.email if user else "") or ""
                     label = nm or em or f"BA #{r.ambassador_id}"
                     why = (
-                        "no reply to the confirmation push/SMS/email"
+                        "no reply to our text or email"
                         if r.confirmation_requested_at
-                        else "was never reached (no push device, SMS, or email)"
+                        else "was never reached (no text or email got through)"
                     )
                     lines.append(f"    - {label}" + (f" <{em}>" if em else "") + f" — {why}")
                 lines.append("")
@@ -580,8 +617,6 @@ class Command(BaseCommand):
             # thing the error monitor ever caught, 2026-07-03).
             import html as _html
 
-            from utils.mailer import Envelope, Mailer
-
             body_html = (
                 '<pre style="font-family:inherit;white-space:pre-wrap;'
                 f'margin:0">{_html.escape(body)}</pre>'
@@ -595,8 +630,7 @@ class Command(BaseCommand):
                         to_emails=recipients,
                     )
 
-            _UnconfirmedAlertMailer().send_now()
-            return True
+            return _UnconfirmedAlertMailer().send_now() is not False
         except Exception:
             logger.exception("unconfirmed-shift alert email failed")
             return False

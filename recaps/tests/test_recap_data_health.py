@@ -2,13 +2,17 @@
 KPIs are implausible, running the REAL matcher over real CustomFieldValues.
 """
 
+from datetime import timedelta
 import io
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.core.management import call_command
+from django.utils import timezone
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from recaps import models as recap_models
+from utils.send_once import NotAccepted
 
 
 @pytest.mark.django_db(transaction=True)
@@ -86,8 +90,6 @@ class TestRecapDataHealth(AmbassadorsGraphQLTestCase):
     def test_audit_runs_in_constant_queries_without_n_plus_1(self):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
-        from django.utils import timezone
-
         ft = recap_models.CustomRecapFieldType.objects.create(
             name="number", created_by=self.system_user
         )
@@ -161,45 +163,51 @@ class TestRecapDataHealth(AmbassadorsGraphQLTestCase):
             f"Expected <= 6 SQL queries for 25 recaps, got {len(ctx.captured_queries)}"
         )
 
-    def test_duplicate_email_guard_skips_repeat_within_12h_unless_forced(self, monkeypatch):
-        from django.utils import timezone
-
-        from digest.models import CronRun
-        from recaps.management.commands.audit_recap_data_health import Command
-
+    def test_the_digest_goes_out_once_a_week_unless_asked_for(self, monkeypatch):
         cr = self._recap("Flagged Event")
         self._field(cr, "Consumers Sampled", "2500")
-
-        sent_calls: list[tuple[int, str]] = []
         monkeypatch.setattr(
-            Command,
-            "_send_digest",
-            lambda self_cmd, flags, scope: sent_calls.append((len(flags), scope)),
+            "tenants.support._resolve_ignite_recipients",
+            lambda: ["team@igniteproductions.co", "someone@a-client.example"],
         )
+        sent, to = [], set()
 
-        # First run with no recent CronRun sends the digest.
-        log1 = self._run("--email")
-        assert "Flag digest emailed." in log1
-        assert len(sent_calls) == 1
+        def answer(value):
+            monkeypatch.setattr(
+                "utils.mailer.Mailer.send_now",
+                lambda mailer: (
+                    sent.append(mailer.envelope().subject),
+                    to.update(mailer.envelope().to_emails),
+                    value,
+                )[-1],
+            )
 
-        # Simulate _heartbeat having stamped a successful run 10 minutes ago.
-        CronRun.objects.create(
-            name="recap-data-health",
-            last_run_at=timezone.now(),
-            last_status=200,
-            last_ok=True,
-            run_count=1,
-        )
+        # A run without the email, or one that was refused, does not count.
+        self._run()
+        answer(False)
+        with pytest.raises(NotAccepted):
+            self._run("--email")
+        answer(True)
+        assert "Flag digest emailed." in self._run("--email")
+        assert len(sent) == 2
 
-        # Immediate re-run skips duplicate email.
-        log2 = self._run("--email")
-        assert "Flag digest skipped" in log2
-        assert len(sent_calls) == 1
+        assert "Flag digest skipped" in self._run("--email")
+        # Still this week's digest days later; next week's is a new one.
+        now = timezone.now()
+        monday = now - timedelta(days=(now.astimezone(ZoneInfo("America/Los_Angeles")).weekday()))
+        monkeypatch.setattr("utils.send_once.timezone.now", lambda: monday + timedelta(days=5))
+        assert "Flag digest skipped" in self._run("--email")
+        assert len(sent) == 2
+        monkeypatch.setattr("utils.send_once.timezone.now", lambda: monday + timedelta(days=7))
+        assert "Flag digest emailed." in self._run("--email")
 
-        # --force-email overrides the 12h guard when explicitly requested.
-        log3 = self._run("--email", "--force-email")
-        assert "Flag digest emailed." in log3
-        assert len(sent_calls) == 2
+        # A person asking for it always gets it.
+        assert "Flag digest emailed." in self._run("--email", "--force-email")
+        type(self.tenant).objects.filter(pk=self.tenant.pk).update(slug="health")
+        for _ in range(2):
+            assert "Flag digest emailed." in self._run("--email", "--tenant-slug", "health")
+        assert len(sent) == 6
+        assert to == {"team@igniteproductions.co"}  # staff only
 
     def test_program_aware_thresholds_and_unapproved_first_triage(self):
         # 1. Festival / Event Activation with 2,400 consumers is valid (<= 10,000), not flagged.

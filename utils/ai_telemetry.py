@@ -1173,6 +1173,17 @@ def is_daily_spend_cap_exceeded() -> bool:
     return state == "stop" or (state == "warn" and _is_catch_up_call())
 
 
+# How a photo job says that the AI service, and not its own budget, ended it.
+_AI_STOPS = ("ai_unavailable", "unavailable", "model_failing", "failures")
+
+
+def ai_failed_the_run(stopped: str) -> bool:
+    """True when a background run ended early because the AI service did not
+    answer. False when a daily limit paused it: that is meant to happen, and
+    staff get an email about it."""
+    return stopped in _AI_STOPS and _daily_state() == "ok"
+
+
 # ─── Staff alerts ───────────────────────────────────────────────────
 
 _ALERT_EVERY = dt.timedelta(days=1)

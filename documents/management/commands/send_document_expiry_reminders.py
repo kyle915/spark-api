@@ -12,7 +12,11 @@ Daily multi-channel compliance, brand-certification & pre-shift readiness watchd
    starting within `--readiness-hours` (default 72, `0` to skip), runs batched
    `compute_ba_shift_readiness` per tenant, deduplicates per `(ambassador_id, event_id)`
    via `AuditLogEntry(kind="readiness_nudge")` + cache, and sends one concise
-   Email + Quo SMS listing exact missing items and the link to complete onboarding.
+   Email + Quo SMS listing exact missing items and how to finish them.
+
+Each notice is written down before it is sent (``utils.send_once``): expiry
+notices once a day, readiness nudges once per shift, however often this runs.
+A nudge that got no answer from the mail service is sent again by the next run.
 
 Zero DB migrations. Best-effort per recipient so one bad contact never aborts the run.
 """
@@ -21,41 +25,24 @@ from __future__ import annotations
 
 import html as html_lib
 import logging
+from contextlib import nullcontext
 from datetime import timedelta
-from urllib.parse import urlparse
 
-from django.conf import settings
 from django.core.cache import cache
 from django.core.management.base import BaseCommand
 from django.db.models import Q
 from django.utils import timezone
 
-from utils.ambassador_sign_in import (
-    PAPERWORK_HELP,
-    SUPPORT_TEXT_NUMBER,
-    ambassador_sign_in_enabled,
-)
+from utils.ambassador_sign_in import PAPERWORK_HELP, SUPPORT_TEXT_NUMBER
+from utils.mailer import may_have_gone_out
+from utils.send_once import claim, not_sure, ops_day, release, sending
 
 logger = logging.getLogger(__name__)
 
 
-def _ba_onboarding_url() -> str:
-    """Public HTTPS BA onboarding / profile URL (never mints localhost in prod emails)."""
-    for setting_name in ("AMBASSADOR_FRONTEND_URL", "PUBLIC_CHECKIN_BASE_URL", "CLIENT_FRONTEND_URL"):
-        raw = str(getattr(settings, setting_name, "") or "").strip().rstrip("/")
-        if not raw.startswith("https://"):
-            continue
-        host = (urlparse(raw).hostname or "").strip().lower()
-        if host and host not in ("localhost", "127.0.0.1") and not host.endswith((".local", ".internal")):
-            return f"{raw}/onboarding"
-    return "https://client.igniteproductions.co/onboarding"
-
-
 def where_to_finish(lead: str, url: str) -> str:
-    """The onboarding page needs a sign-in; the training page does not."""
-    if url == _ba_onboarding_url() and not ambassador_sign_in_enabled():
-        return PAPERWORK_HELP
-    return f"{lead}: {url}"
+    """The training page, which needs no login. For the rest they text us."""
+    return f"{lead}: {url}" if url else PAPERWORK_HELP
 
 
 def _plain_to_html(body: str) -> str:
@@ -73,7 +60,11 @@ def _send_expiry_email(
     body: str,
     *,
     context: str = "document_expiry",
+    nudge=None,
 ) -> bool:
+    """True when the email went out. An expiry notice comes back the next day,
+    so there it is also True when nobody knows. A nudge does not: its entry
+    (``nudge``) then says so, and the next run sends it again."""
     from utils.email_suppression import is_email_suppressed
     from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
     from utils.outbound import block_if_suppressed
@@ -95,11 +86,15 @@ def _send_expiry_email(
             )
 
     try:
-        res = _ComplianceNoticeMailer().send_now()
+        with sending(nudge) if nudge is not None else nullcontext():
+            res = _ComplianceNoticeMailer().send_now()
         return res is not False and res is not None
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.warning("%s email failed", context, exc_info=True)
-        return False
+        if nudge is not None and may_have_gone_out(exc):
+            not_sure(nudge)
+            return False
+        return may_have_gone_out(exc)
 
 
 def _send_expiry_sms(
@@ -179,6 +174,7 @@ class Command(BaseCommand):
         dry = bool(opts["dry_run"])
         now = timezone.now()
         today = now.date()
+        notice_day = ops_day(now).isoformat()
         horizon = today + timedelta(days=days)
 
         # 1) Mark already-expired active docs as expired (housekeeping).
@@ -291,20 +287,24 @@ class Command(BaseCommand):
                         doc_sent += 1
                         continue
 
+                    notice = claim("document_expiry", f"{amb_id}:{notice_day}")
+                    if notice is None:
+                        continue
                     delivered = False
                     if uid and uid in device_user_ids:
                         try:
-                            _send_push_to_user_sync(
-                                uid,
-                                title=title,
-                                body=body,
-                                data={
-                                    "screen": "profile",
-                                    "type": "document_expiry",
-                                    "count": len(docs),
-                                },
+                            delivered = bool(
+                                _send_push_to_user_sync(
+                                    uid,
+                                    title=title,
+                                    body=body,
+                                    data={
+                                        "screen": "profile",
+                                        "type": "document_expiry",
+                                        "count": len(docs),
+                                    },
+                                )
                             )
-                            delivered = True
                         except Exception:  # noqa: BLE001
                             logger.warning(
                                 "document expiry push failed user=%s", uid, exc_info=True
@@ -313,16 +313,7 @@ class Command(BaseCommand):
                     if _send_expiry_email(
                         email,
                         f"[Spark] {title}",
-                        (
-                            f"Hi {ba_name},\n\n"
-                            f"{body}\n"
-                            + (
-                                "\nPlease upload your renewed credential in Spark before your next shift "
-                                "so your eligibility stays active.\n"
-                                if ambassador_sign_in_enabled()
-                                else ""
-                            )
-                        ),
+                        f"Hi {ba_name},\n\n{body}\n",
                     ):
                         delivered = True
 
@@ -335,6 +326,8 @@ class Command(BaseCommand):
 
                     if delivered:
                         doc_sent += 1
+                    else:
+                        release(notice, "Nothing went out.")
                 except Exception:  # noqa: BLE001
                     logger.warning(
                         "document expiry notify failed amb=%s", amb_id, exc_info=True
@@ -393,16 +386,24 @@ class Command(BaseCommand):
                         cert_sent += 1
                         continue
 
+                    notice = claim(
+                        "certificate_expiry",
+                        f"{cert.id}:{notice_day}",
+                        tenant_id=getattr(cert, "tenant_id", None),
+                    )
+                    if notice is None:
+                        continue
                     delivered = False
                     if uid and uid in device_user_ids:
                         try:
-                            _send_push_to_user_sync(
-                                uid,
-                                title=f"{brand_name} certification",
-                                body=msg,
-                                data={"screen": "profile", "type": "brand_cert_expiry"},
+                            delivered = bool(
+                                _send_push_to_user_sync(
+                                    uid,
+                                    title=f"{brand_name} certification",
+                                    body=msg,
+                                    data={"screen": "profile", "type": "brand_cert_expiry"},
+                                )
                             )
-                            delivered = True
                         except Exception:  # noqa: BLE001
                             logger.warning(
                                 "brand cert expiry push failed user=%s", uid, exc_info=True
@@ -413,6 +414,8 @@ class Command(BaseCommand):
                         delivered = True
                     if delivered:
                         cert_sent += 1
+                    else:
+                        release(notice, "Nothing went out.")
                 except Exception:  # noqa: BLE001
                     logger.warning(
                         "brand cert expiry notify failed cert=%s", cert.id, exc_info=True
@@ -503,6 +506,7 @@ class Command(BaseCommand):
             AuditLogEntry.objects.filter(
                 kind=READINESS_NUDGE_KIND,
                 operation__in=list(op_by_pair.values()),
+                success=True,
             ).values_list("operation", flat=True)
         )
 
@@ -539,7 +543,6 @@ class Command(BaseCommand):
             if tid and code:
                 hub_code_by_tenant.setdefault(int(tid), str(code))
 
-        onboarding_url = _ba_onboarding_url()
         nudged = 0
         seen_pairs: set[tuple[int, int]] = set()
 
@@ -585,7 +588,7 @@ class Command(BaseCommand):
                         and not rd.missing_wingspan
                         and (rd.missing_brand_cert or rd.missing_docs)
                     )
-                    else onboarding_url
+                    else ""
                 )
                 extra_training = (
                     f"\nBrand readiness hub: {training_url}"
@@ -614,12 +617,21 @@ class Command(BaseCommand):
                     nudged += 1
                     continue
 
+                nudge = claim(
+                    READINESS_NUDGE_KIND,
+                    op_by_pair[pair],
+                    tenant_id=tid,
+                    repeat_after_a_day=True,
+                )
+                if nudge is None:
+                    continue
                 channels: list[str] = []
                 if _send_expiry_email(
                     email,
                     email_subject,
                     email_body,
                     context="readiness_nudge",
+                    nudge=nudge,
                 ):
                     channels.append("email")
                 if _send_expiry_sms(
@@ -630,22 +642,18 @@ class Command(BaseCommand):
                 ):
                     channels.append("sms")
 
-                if channels:
-                    op_key = op_by_pair[pair]
-                    AuditLogEntry.objects.create(
-                        tenant_id=tid,
-                        user=user if getattr(user, "pk", None) else None,
+                if not channels:
+                    release(nudge, "Nothing went out.")
+                else:
+                    AuditLogEntry.objects.filter(pk=nudge.pk).update(
+                        user_id=getattr(user, "pk", None),
                         user_email=email[:254],
-                        is_admin=False,
-                        kind=READINESS_NUDGE_KIND,
-                        operation=op_key,
                         params={
                             "ambassador_id": int(ae.ambassador_id),
                             "event_id": int(ae.event_id),
                             "missing_items": list(rd.missing_items),
                             "channels": channels,
                         },
-                        success=True,
                         detail=missing_list[:500],
                     )
                     try:
@@ -682,21 +690,11 @@ class Command(BaseCommand):
             )
             return (
                 "Document expiring soon",
-                f"Your {name} expires {when}. "
-                + (
-                    "Renew and re-upload to keep your shift eligibility active."
-                    if ambassador_sign_in_enabled()
-                    else "Renew it to keep your shift eligibility active, then text "
-                    f"{SUPPORT_TEXT_NUMBER} and we'll tell you how to send it."
-                ),
+                f"Your {name} expires {when}. Renew it to keep your shift eligibility "
+                f"active, then text {SUPPORT_TEXT_NUMBER} and we'll tell you how to send it.",
             )
         return (
             "Documents expiring soon",
-            f"{len(docs)} of your compliance documents expire soon. "
-            + (
-                "Review and renew them in Spark."
-                if ambassador_sign_in_enabled()
-                else f"Renew them, then text {SUPPORT_TEXT_NUMBER} and we'll tell "
-                "you how to send them."
-            ),
+            f"{len(docs)} of your compliance documents expire soon. Renew them, then "
+            f"text {SUPPORT_TEXT_NUMBER} and we'll tell you how to send them.",
         )

@@ -23,11 +23,13 @@ from jobs.notification_rules import (
     _event_start_datetime,
     _to_utc_aware,
 )
+from utils.db import write_through_a_drop
 from utils.onesignal import (
     OneSignalError,
     one_signal_client,
     onesignal_delivered,
 )
+from utils.send_once import until_answered
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +40,16 @@ REMINDER_3H_EXACT_SCHEDULE_PREFIX = "jobs.ambassador_event_reminders.3h"
 REMINDER_15M_EXACT_SCHEDULE_PREFIX = "jobs.ambassador_event_reminders.15m"
 END_REMINDER_15M_EXACT_SCHEDULE_PREFIX = "jobs.ambassador_event_end_reminders.15m"
 REMINDER_ALLOWED_STATUS_SLUGS = {"approved", "accepted"}
-# A 24h/3h reminder email that fails is retried on the next cron pass (every
-# ~10 min) until it goes out or this many tries have failed.
+# A 24h/3h reminder email that fails is retried until it goes out or this many
+# tries have failed.
 REMINDER_EMAIL_MAX_ATTEMPTS = 5
+# How long to wait after the first, second, ... failed try, so that a short
+# outage does not use up all the tries. The last one still comes before a shift
+# that is three hours away. A run can start a little early.
+REMINDER_EMAIL_RETRY_AFTER = {
+    tries: datetime.timedelta(minutes=minutes)
+    for tries, minutes in ((1, 9), (2, 19), (3, 39), (4, 59))
+}
 _REMINDER_ATTEMPTS_FIELD = {
     "reminder_sent_at": "reminder_24h_attempts",
     "reminder_3h_sent_at": "reminder_3h_attempts",
@@ -614,6 +623,31 @@ def backfill_ambassador_job_reminders() -> dict[str, int]:
     }
 
 
+def reminder_email_due_q(attempts_field: str, now: datetime.datetime) -> Q:
+    """Not tried yet, or tried, with tries left, long enough ago."""
+    due = Q(**{attempts_field: 0})
+    for tries, wait in REMINDER_EMAIL_RETRY_AFTER.items():
+        due |= Q(**{attempts_field: tries}, updated_at__lte=now - wait)
+    return due
+
+
+def _claim_reminder(ambassador_job: AmbassadorJob, reminder_field: str) -> bool:
+    """Stamp a reminder before it is sent, so two runs cannot both send it."""
+    return bool(
+        AmbassadorJob.objects.filter(
+            pk=ambassador_job.pk, **{f"{reminder_field}__isnull": True}
+        ).update(**{reminder_field: _to_utc_aware(timezone.now())})
+    )
+
+
+def _release_reminder(ambassador_job: AmbassadorJob, reminder_field: str) -> None:
+    """It did not go out: take the stamp back so the next pass tries again."""
+    write_through_a_drop(
+        AmbassadorJob.objects.filter(pk=ambassador_job.pk).update,
+        **{reminder_field: None},
+    )
+
+
 def _send_ambassador_job_exact_reminder(
     ambassador_job_id: int,
     *,
@@ -686,8 +720,13 @@ def _send_ambassador_job_exact_reminder(
         to_emails=[recipient_email],
         recipient_first_name=(ambassador_user.first_name or "").strip() or None,
     )
+    if not _claim_reminder(ambassador_job, reminder_field):
+        return 0
     try:
-        delivered = mailer.send()
+        # A try without an answer may have arrived. The same words again are the
+        # same message to the mail service, so nobody gets it twice.
+        with until_answered("job_reminder_email", f"{ambassador_job.pk}:{reminder_field}"):
+            delivered = mailer.send_now()
     except Exception:  # noqa: BLE001 — a failed try is retried, not fatal
         logger.warning(
             "%s reminder email raised for ambassador_job=%s",
@@ -698,16 +737,18 @@ def _send_ambassador_job_exact_reminder(
         delivered = False
 
     if delivered is False:
-        # Not sent: leave the *_sent_at stamp empty so the next cron pass
-        # tries again, and count the try so a permanently failing address
-        # stops after REMINDER_EMAIL_MAX_ATTEMPTS.
+        # Not sent: count the try, so a permanently failing address stops
+        # after REMINDER_EMAIL_MAX_ATTEMPTS.
+        _release_reminder(ambassador_job, reminder_field)
         if attempts_field:
+            # updated_at says when the last try was (reminder_email_due_q).
             AmbassadorJob.objects.filter(pk=ambassador_job.pk).update(
-                **{attempts_field: F(attempts_field) + 1}
+                **{attempts_field: F(attempts_field) + 1}, updated_at=timezone.now()
             )
             tried = (getattr(ambassador_job, attempts_field, 0) or 0) + 1
             if tried >= REMINDER_EMAIL_MAX_ATTEMPTS:
-                logger.warning(
+                # Staff get this one by email (utils.error_monitor).
+                logger.error(
                     "Giving up on %s reminder email for ambassador_job=%s after %s tries",
                     reminder_label,
                     ambassador_job_id,
@@ -715,9 +756,8 @@ def _send_ambassador_job_exact_reminder(
                 )
         return 0
 
-    setattr(ambassador_job, reminder_field, _to_utc_aware(timezone.now()))
-    ambassador_job.save(update_fields=[reminder_field])
-    return 1
+    # None: nobody to send it to. Trying again would not change that.
+    return 0 if delivered is None else 1
 
 
 @job("default", retry=Retry(max=3, interval=[60, 120, 240]))
@@ -761,8 +801,8 @@ def _deliver_ambassador_job_push(
     """Send a shift reminder via OneSignal, then Expo if needed.
 
     Returns 1 if a device was reached, 0 if the BA has no push subscription
-    (attempt complete — caller should stamp so the cron does not retry), or
-    -1 on an unexpected OneSignal/Expo failure (caller should not stamp).
+    (attempt complete — the stamp stays so the cron does not retry), or
+    -1 on an unexpected OneSignal/Expo failure (caller takes the stamp back).
 
     Missing/unsubscribed OneSignal players are expected: spark-mobile
     registers Expo tokens, not OneSignal.login. Those must not logger.exception
@@ -870,6 +910,8 @@ def send_ambassador_job_15m_reminder_push(
         "ambassador_job_id": str(ambassador_job.id),
         "deep_link": deep_link,
     }
+    if not _claim_reminder(ambassador_job, "reminder_15m_sent_at"):
+        return 0
     result = _deliver_ambassador_job_push(
         ambassador_job,
         title=title,
@@ -878,10 +920,8 @@ def send_ambassador_job_15m_reminder_push(
         data=data,
     )
     if result < 0:
+        _release_reminder(ambassador_job, "reminder_15m_sent_at")
         return 0
-
-    ambassador_job.reminder_15m_sent_at = _to_utc_aware(timezone.now())
-    ambassador_job.save(update_fields=["reminder_15m_sent_at"])
     return result
 
 
@@ -946,6 +986,8 @@ def send_ambassador_job_end_15m_reminder_push(
         )
         push_type = "event_ended_clock_out_recap_15m"
 
+    if not _claim_reminder(ambassador_job, "reminder_end_15m_sent_at"):
+        return 0
     result = _deliver_ambassador_job_push(
         ambassador_job,
         title=title,
@@ -959,10 +1001,8 @@ def send_ambassador_job_end_15m_reminder_push(
         },
     )
     if result < 0:
+        _release_reminder(ambassador_job, "reminder_end_15m_sent_at")
         return 0
-
-    ambassador_job.reminder_end_15m_sent_at = _to_utc_aware(timezone.now())
-    ambassador_job.save(update_fields=["reminder_end_15m_sent_at"])
     return result
 
 

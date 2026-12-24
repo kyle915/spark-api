@@ -6,7 +6,8 @@ rolled them up for payroll. This aggregates the prior Monday–Sunday week
 per tenant → per BA → per session, emails an HTML summary with a CSV
 attachment, and stays silent when the week had no completed sessions.
 
-Recipients: settings.MILEAGE_REPORT_EMAILS. Window override for reruns:
+Recipients: settings.MILEAGE_REPORT_EMAILS. A week is reported once, however
+often this runs (utils/send_once.py). To send a week again, name it:
 --week-ending YYYY-MM-DD (a Sunday). Dry-run prints the summary without
 sending. Prod: WeeklyMileageReportView (/internal/cron/weekly-mileage-report)
 + the weekly-mileage-report workflow (Mondays 13:00 UTC + manual dispatch).
@@ -22,6 +23,9 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from ambassadors.models import MileageSession
+from utils.send_once import ALREADY_SENT, SENT, send_once
+
+SENT_KIND = "weekly_mileage_report"
 
 
 class Command(BaseCommand):
@@ -123,10 +127,15 @@ class Command(BaseCommand):
             w("DRY-RUN — email not sent.")
             return
 
-        self._send(week_start, week_end, rows, totals, grand)
-        w(self.style.SUCCESS("Report emailed."))
+        outcome = self._send(
+            week_start, week_end, rows, totals, grand, again=bool(opts["week_ending"])
+        )
+        if outcome == SENT:
+            w(self.style.SUCCESS("Report emailed."))
+        elif outcome == ALREADY_SENT:
+            w("Already emailed. Use --week-ending to send it again.")
 
-    def _send(self, week_start, week_end, rows, totals, grand):
+    def _send(self, week_start, week_end, rows, totals, grand, *, again):
         import html as _html
 
         from django.conf import settings
@@ -138,7 +147,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 "MILEAGE_REPORT_EMAILS is empty — nothing sent."
             ))
-            return
+            return None
 
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
@@ -181,4 +190,6 @@ class Command(BaseCommand):
                     }],
                 )
 
-        _ReportMailer().send_now()
+        return send_once(
+            SENT_KIND, week_end.isoformat(), _ReportMailer().send_now, again=again
+        )

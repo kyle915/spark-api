@@ -42,7 +42,7 @@ class Command(BaseCommand):
         )
         if not result.get("ok"):
             self.stdout.write(self.style.ERROR(f"FAILED: {result}"))
-            return
+            raise CommandError(f"The sheet was not updated: {result.get('error')}")
 
         self.stdout.write(
             f"  events_run={result.get('events_run')} consumers={result.get('consumers')} "

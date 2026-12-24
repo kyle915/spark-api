@@ -100,8 +100,8 @@ class Command(BaseCommand):
         self.stdout.write(msg)
 
     def _send_alert(self, gap_count: int, foreign_count: int) -> bool:
-        """Best-effort regression alert to the Ignite team — reuses the same
-        recipient resolution the support-ticket notify uses. Never raises.
+        """Best-effort regression alert to the Ignite team, once a week — reuses
+        the same recipient resolution the support-ticket notify uses. Never raises.
 
         Uses the house Resend mailer, NOT django.core.mail: Cloud Run has no
         SMTP on localhost:1025, so EmailMessage.send() dies with
@@ -112,10 +112,11 @@ class Command(BaseCommand):
         try:
             import html as _html
 
-            from tenants.support import _resolve_ignite_recipients
+            from tenants.support import staff_recipients
             from utils.mailer import Envelope, Mailer
+            from utils.send_once import SENT, ops_week, send_once
 
-            recipients = _resolve_ignite_recipients()
+            recipients = staff_recipients()
             if not recipients:
                 self.stdout.write(
                     "  [notify] No Ignite recipients resolved — alert skipped."
@@ -147,7 +148,14 @@ class Command(BaseCommand):
                         to_emails=recipients,
                     )
 
-            _OnboardingAuditAlertMailer().send_now()
+            outcome = send_once(
+                "onboarding_audit",
+                ops_week().isoformat(),
+                _OnboardingAuditAlertMailer().send_now,
+            )
+            if outcome != SENT:
+                self.stdout.write(f"  [notify] Alert not emailed: {outcome}.")
+                return False
             self.stdout.write(
                 f"  [notify] Alert emailed to {len(recipients)} recipient(s)."
             )

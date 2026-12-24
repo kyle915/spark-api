@@ -22,6 +22,7 @@ Nothing in this module sends anything to anyone.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, timedelta
 
 from django.conf import settings
@@ -34,6 +35,8 @@ from brand_insights.facts import SavedKeys, gather_visits
 from events.retailer_aliases import accepted_alias_map
 
 logger = logging.getLogger(__name__)
+
+JOB = "generate-brand-insights"
 
 # A brand sees recommendations from a run at most this old, and alerts about
 # a week that ended at most this long ago.
@@ -228,20 +231,31 @@ def tenants_with_recent_recaps(today: date) -> list[int]:
 
 
 def generate_all(
-    today: date | None = None, *, tenant_id: int | None = None, apply: bool = False
+    today: date | None = None,
+    *,
+    tenant_id: int | None = None,
+    apply: bool = False,
+    deadline: float | None = None,
 ) -> dict:
     """The daily job. Dry run (the default) works out the findings and
-    stores nothing and calls no model. Sends nothing."""
+    stores nothing and calls no model. Sends nothing. Past ``deadline``
+    (``time.monotonic()``) the brands left wait for the next run, which
+    begins with them."""
+    from digest.models import from_next_brand, remember_next_brand
     from tenants.models import Tenant
 
     today = today or ops_today()
-    ids = tenants_with_recent_recaps(today)
+    ids = from_next_brand(JOB, tenants_with_recent_recaps(today))
     if tenant_id is not None:
         ids = [i for i in ids if i == tenant_id]
     names = dict(Tenant.objects.filter(id__in=ids).values_list("id", "name"))
     results = []
     for tid in ids:
         entry = {"tenant_id": tid, "tenant_name": names.get(tid, "")}
+        if deadline is not None and time.monotonic() > deadline:
+            if apply:
+                remember_next_brand(JOB, tid)
+            break
         try:
             if apply:
                 entry.update(generate_for_tenant(tid, today))
@@ -257,7 +271,9 @@ def generate_all(
         "date": today.isoformat(),
         "mode": "apply" if apply else "dry_run",
         "brands": len(results),
+        "next_run": len(ids) - len(results),
         "written": sum(int(r.get("written") or 0) for r in results),
+        "failed": sum(1 for r in results if "error" in r),
         "emails_sent": 0,
         "tenants": results,
     }

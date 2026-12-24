@@ -29,7 +29,7 @@ from googleapiclient.errors import HttpError
 from events.routing import liquid_death_territory
 from recaps.models import CustomRecap
 from recaps.pdf import _event_date, _event_state
-from recaps.recap_sheet_export import SERVICE_ACCOUNT_EMAIL, _tab_titles
+from recaps.recap_sheet_export import SERVICE_ACCOUNT_EMAIL, _tab_titles, replace_values
 from recaps.report_service import (
     CampaignReportKpis,
     _accumulate_custom,
@@ -931,15 +931,12 @@ def write_ld_summary(
             None,
         )
 
-        # Clear values, then WIPE all cell formatting before writing. clear()
-        # only clears values — leftover formats from a prior layout (e.g. an
-        # old "% of Total" column now sitting under "Single Cans") would force
-        # a wrong percent display onto the new numbers. Resetting userEntered
-        # format to default first, then USER_ENTERED writes, lets Sheets
-        # auto-format each value (plain numbers; "22.6%" strings → percent).
-        svc.spreadsheets().values().clear(
-            spreadsheetId=sheet_id, range=f"'{actual}'!A:ZZ"
-        ).execute()
+        # WIPE all cell formatting before writing — leftover formats from a
+        # prior layout (e.g. an old "% of Total" column now sitting under
+        # "Single Cans") would force a wrong percent display onto the new
+        # numbers. Resetting userEntered format to default first, then
+        # USER_ENTERED writes, lets Sheets auto-format each value (plain
+        # numbers; "22.6%" strings → percent).
         if gid is not None:
             svc.spreadsheets().batchUpdate(
                 spreadsheetId=sheet_id,
@@ -947,12 +944,7 @@ def write_ld_summary(
                     {"repeatCell": {"range": {"sheetId": gid}, "cell": {}, "fields": "userEnteredFormat"}}
                 ]},
             ).execute()
-        svc.spreadsheets().values().update(
-            spreadsheetId=sheet_id,
-            range=f"'{actual}'!A1",
-            valueInputOption="USER_ENTERED",
-            body={"values": grid},
-        ).execute()
+        replace_values(svc, sheet_id, actual, grid)
 
         # Apply branded formatting (non-fatal — values are already written).
         formatted = False

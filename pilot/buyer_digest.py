@@ -25,6 +25,16 @@ from pilot.permissions import ResolvedWorkspaceAccess
 from pilot.pos import system_workspace_access
 from pilot.workspaces import ensure_workspace_profile
 from tenants.models import parse_recipient_emails
+from utils.send_once import (
+    ALREADY_SENT,
+    SENT,
+    NotAccepted,
+    already_sent,
+    ops_week,
+    send_once,
+)
+
+SENT_KIND = "weekly_buyer_digest"
 
 
 def buyer_digest_recipients(profile: WorkspaceProfile) -> list[str]:
@@ -227,7 +237,11 @@ def send_buyer_digest_for_tenant(
     period_start: date | None = None,
     period_end: date | None = None,
 ) -> dict[str, Any]:
-    """Build + optionally email one tenant's weekly buyer digest."""
+    """Build + optionally email one tenant's weekly buyer digest.
+
+    A tenant gets one a week. One address, or a period given by hand, is a
+    person asking for a copy: that always sends, and is not counted.
+    """
     from pilot.envelopes import BuyerWeeklyDigestMailer
 
     profile = ensure_workspace_profile(tenant)
@@ -244,6 +258,15 @@ def send_buyer_digest_for_tenant(
         recipients = matched[:1]
     if not recipients:
         return {"status": "skipped_no_recipients"}
+
+    by_hand = bool(only_email or period_start or period_end)
+    sent_key = ops_week().isoformat()
+    if (
+        not dry_run
+        and not by_hand
+        and already_sent(SENT_KIND, sent_key, tenant_id=tenant.id)
+    ):
+        return {"status": "skipped_already_sent"}
 
     access = system_workspace_access(tenant, for_brand_readers=True)
     # Default window: trailing 7 days ending yesterday (Mon cron → prior week).
@@ -301,17 +324,25 @@ def send_buyer_digest_for_tenant(
     # send_now avoids RQ/Redis dependency on Cloud Run cron paths.
     # Mailer returns False on provider rejection, None when nothing was sent
     # (empty/suppressed recipients). Only True means a successful dispatch.
-    sent = mailer.send_now()
-    if sent is not True:
-        return {
-            "status": "failed_send" if sent is False else "skipped_not_sent",
-            "recipients": recipients,
-            "row_count": payload["row_count"],
-            "period_start": str(eff_start),
-            "period_end": str(eff_end),
-        }
+    if by_hand:
+        sent = mailer.send_now()
+        if sent is None:
+            status = "skipped_not_sent"
+        else:
+            status = "sent" if sent else "failed_send"
+    else:
+        try:
+            outcome = send_once(
+                SENT_KIND, sent_key, mailer.send_now, tenant_id=tenant.id
+            )
+        except NotAccepted:
+            status = "failed_send"
+        else:
+            status = {SENT: "sent", ALREADY_SENT: "skipped_already_sent"}.get(
+                outcome, "skipped_not_sent"
+            )
     return {
-        "status": "sent",
+        "status": status,
         "recipients": recipients,
         "row_count": payload["row_count"],
         "period_start": str(eff_start),

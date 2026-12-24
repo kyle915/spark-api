@@ -14,7 +14,8 @@ Two feeds, one sink:
    feed 1. Expected business denials ("Event not found.") stay INFO.
 
 Sink: get_or_create a ``digest.BackendErrorEvent`` per signature, bump
-counts, and email an alert at most once per signature per hour. Alerts are
+counts, and email an alert at most once per signature per hour (once a day
+for a scheduled job that failed). Alerts are
 gated by settings.BACKEND_ERROR_ALERTS_ENABLED (defaults to on only when
 DEBUG is off) so tests/CI don't pollute outboxes.
 
@@ -26,11 +27,24 @@ reporting an error is swallowed).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import traceback as tb_module
+from contextvars import ContextVar
 from datetime import timedelta
 
 ALERT_MIN_INTERVAL = timedelta(hours=1)
+
+# A scheduled job that fails would fail again on each run, so staff hear once a
+# day. Its view logs the exception first and then answers 500: the 500 is the
+# one that emails, for every job alike. Any other error logged while the job
+# runs shares that one email, and keeps its own row with the details. A little
+# less than a day: tomorrow's run may fail some seconds earlier than today's.
+JOB_ALERT_INTERVAL = timedelta(hours=23)
+_JOB_PATH = "/internal/cron/"
+# The job this code runs in, if any. ``digest.urls`` sets it.
+current_job: ContextVar[str | None] = ContextVar("current_job", default=None)
+_JOB_LOGGER = re.compile(r"digest\.(rollup_)?cron|.+\.cron(_views)?$")
 
 _local = threading.local()
 _internal_logger = logging.getLogger("utils.error_monitor.internal")
@@ -54,6 +68,7 @@ def report_backend_error(
     location: str = "",
     tb: str = "",
     notice_every: timedelta | None = None,
+    email: bool = True,
 ) -> None:
     """Record an error occurrence + send a throttled alert email.
 
@@ -88,7 +103,7 @@ def report_backend_error(
             )
             row.refresh_from_db()
 
-        if not getattr(settings, "BACKEND_ERROR_ALERTS_ENABLED", False):
+        if not email or not getattr(settings, "BACKEND_ERROR_ALERTS_ENABLED", False):
             return
         now = timezone.now()
         previous = row.last_alerted_at
@@ -103,8 +118,9 @@ def report_backend_error(
             return
         if notice_every is None:
             _send_alert(row)
-        elif _send_notice(row) is False:
-            # Not accepted: give the slot back, or a day would pass unheard.
+        elif _send_notice(row, f"alert {row.signature}, after {previous}") is False:
+            # Not accepted: give the slot back, or a day would pass unheard. When
+            # nobody knows, the next one is the same email to the mail service.
             BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
                 last_alerted_at=previous
             )
@@ -133,7 +149,7 @@ def _send_alert(row) -> None:
     _email_staff(f"[Spark alert] {row.signature} (×{row.count})", body)
 
 
-def _send_notice(row) -> bool | None:
+def _send_notice(row, message: str) -> bool | None:
     """Email a :func:`report_backend_error` notice. False when not accepted."""
     import html as _html
 
@@ -144,13 +160,14 @@ def _send_notice(row) -> bool | None:
     <p style="margin:0 0 12px">{_html.escape(row.message[:2000])}</p>
     <p style="color:#666">Spark sends this at most once a day.</p>
     """,
+        message,
     )
 
 
-def _email_staff(subject: str, body: str) -> bool | None:
+def _email_staff(subject: str, body: str, message: str = "") -> bool | None:
     from django.conf import settings
 
-    from utils.mailer import Envelope, Mailer
+    from utils.mailer import Envelope, Mailer, same_message
 
     recipients = list(getattr(settings, "BACKEND_ERROR_ALERT_EMAILS", []) or [])
     if not recipients:
@@ -160,7 +177,10 @@ def _email_staff(subject: str, body: str) -> bool | None:
         def envelope(self) -> Envelope:
             return Envelope(subject=subject, html=body, to_emails=recipients)
 
-    return _AlertMailer().send()
+    # An error can be reported while another message is being sent. The alert is
+    # not that message. ``message`` names an alert that may be sent again.
+    with same_message(message):
+        return _AlertMailer().send()
 
 
 class ErrorEventLogHandler(logging.Handler):
@@ -178,29 +198,45 @@ class ErrorEventLogHandler(logging.Handler):
             if "localhost:6379" in message or "127.0.0.1:6379" in message:
                 return
             signature = f"{record.name}:{record.funcName}"
-            tb = ""
+            tb = path = ""
+            if record.name == "django.request" and ": /" in message:
+                raw_path = "/" + message.split(": /", 1)[1].strip()
+                path = raw_path.split("?", 1)[0].split()[0][:180]
+            is_job = path.startswith(_JOB_PATH)
+            from_job_view = bool(_JOB_LOGGER.match(record.name))
             if record.exc_info and record.exc_info[0] is not None:
                 from django.core.management.base import CommandError
 
-                if record.name.startswith("digest.") and issubclass(
+                if (from_job_view or record.name.startswith("digest.")) and issubclass(
                     record.exc_info[0], CommandError
                 ):
                     # Caller input errors (unknown tenant slug, invalid date)
                     # are not backend outages — don't page Spark alerts.
                     return
-                signature = f"{record.exc_info[0].__name__}:{signature}"
+                if not is_job:
+                    signature = f"{record.exc_info[0].__name__}:{signature}"
                 tb = "".join(tb_module.format_exception(*record.exc_info))
-            elif record.name == "django.request" and ": /" in message:
+            if is_job or (path and not tb):
                 # Scope handled 500s (`Internal Server Error: /path`) per route
                 # so unrelated endpoints never lump into one generic counter.
-                raw_path = "/" + message.split(": /", 1)[1].strip()
-                clean_path = raw_path.split("?", 1)[0].split()[0][:180]
-                signature = f"{signature}:{clean_path}"
+                signature = f"{signature}:{path}"
+            location = f"{record.pathname}:{record.lineno}"
+            job = current_job.get()
             report_backend_error(
                 signature=signature,
                 message=message,
-                location=f"{record.pathname}:{record.lineno}",
+                location=location,
                 tb=tb,
+                notice_every=JOB_ALERT_INTERVAL if is_job else None,
+                email=is_job or not (job or from_job_view),
             )
+            if job and not is_job and not from_job_view:
+                # The signature its 500 has, so that both count as one.
+                report_backend_error(
+                    signature=f"django.request:log_response:{_JOB_PATH}{job}",
+                    message=message,
+                    location=location,
+                    notice_every=JOB_ALERT_INTERVAL,
+                )
         except Exception:
             _internal_logger.warning("error-monitor handler emit failed", exc_info=True)

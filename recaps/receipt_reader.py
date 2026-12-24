@@ -1238,7 +1238,7 @@ def read_pending_receipts(
                 counts["skipped"] += 1
                 _use_store_numbers(touched)
                 return {**counts, **report_extra, "ai_unavailable": True,
-                        "recap_ids": sorted(touched)}
+                        "stopped": "ai_unavailable", "recap_ids": sorted(touched)}
             except (
                 BlobTooLargeError,
                 ImageOversizedError,
@@ -1337,6 +1337,8 @@ def read_pending_receipts(
                 break
         _use_store_numbers(touched)
         report_extra["capped"] = budget < limit and pending.count() > 0
+        if counts["kept_waiting"] and not worked and not stopped:
+            stopped = "ai_unavailable"  # too few receipts to count as failing
         return {
             **counts,
             **report_extra,

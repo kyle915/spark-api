@@ -9,8 +9,9 @@ nothing, and the stamp stops a second send.
 from __future__ import annotations
 
 import io
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.core.management import call_command
@@ -20,9 +21,13 @@ from django.utils import timezone
 from ambassadors.draft_reminders import send_walkup_draft_reminders
 from ambassadors.models import WalkupRecapDraft
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from events.models import State, TimeZone
+from utils.tests.mail_service import mail_service, no_answer
 
 CRON_URL = "/internal/cron/walkup-draft-reminders"
 VALID_SECRET = "test-cron-secret-value-only-for-tests"
+NO_ANSWER = no_answer()
+setattr(NO_ANSWER, "may_have_gone_out", True)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -43,6 +48,7 @@ class TestWalkupDraftReminders(AmbassadorsGraphQLTestCase):
             email="ba-reminder@test.com",
             role=self.roles["ambassador"],
         )
+        self.user = ba_user
         self.ba = self.create_ambassador(ba_user)
         etype = self.create_event_type("Retail Sampling", self.tenant)
         self.event = self.create_event(
@@ -113,6 +119,80 @@ class TestWalkupDraftReminders(AmbassadorsGraphQLTestCase):
         counts = self._run()
         assert counts["sent"] == 0
         assert len(self.sent) == 1
+
+    @pytest.mark.parametrize(
+        "on, hour, sent",
+        [(True, 20, 1), (True, 21, 0), (True, 2, 0), (True, 7, 0), (True, 8, 1), (False, 2, 1)],
+    )
+    def test_quiet_hours_hold_the_reminder(self, settings, on, hour, sent):
+        """9 PM to 8 AM where the shift was; the next hourly run sends it."""
+        settings.TEXT_QUIET_HOURS_ENABLED = on
+        central = ZoneInfo("America/Chicago")
+        self.event.timezone = TimeZone.objects.create(
+            name="America/Chicago", code="", offset=-360
+        )
+        self.event.save(update_fields=["timezone"])
+        draft = self._draft()
+        now = datetime.combine(
+            (timezone.now() + timedelta(days=1)).astimezone(central).date(), time(hour, 30), central
+        )
+        counts = self._run(now=now)
+        assert (counts["sent"], counts["held"], len(self.sent)) == (sent, 1 - sent, sent)
+        draft.refresh_from_db()
+        assert (draft.reminder_sent_at is not None) == bool(sent)
+        if on and not sent:
+            morning = now.replace(hour=9) + timedelta(days=hour > 12)
+            assert self._run(now=morning)["sent"] == 1
+
+    def test_quiet_hours_go_by_the_state_of_a_walk_in_without_a_time_zone(self, settings):
+        """8:30 PM in Chicago is 9:30 PM in New York."""
+        settings.TEXT_QUIET_HOURS_ENABLED = True
+        self.event.state = State.objects.create(
+            name="New York", code="NY", created_by=self.actor
+        )
+        self.event.save(update_fields=["state"])
+        self._draft()
+        tomorrow = (timezone.now() + timedelta(days=1)).date()
+        now = datetime.combine(tomorrow, time(20, 30), ZoneInfo("America/Chicago"))
+        assert self._run(now=now)["held"] == 1
+
+    def _tries(self, answer, runs):
+        """How often the mail service was asked, and whether it stays stamped."""
+        draft = self._draft()
+        asked = 0
+        for _ in range(runs):
+            with patch("utils.mailer.Mailer.send_now", side_effect=[answer]) as send:
+                self._run(send_email=None)
+            asked += send.call_count
+        draft.refresh_from_db()
+        return asked, draft.reminder_sent_at is not None
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_a_reminder_without_an_answer_is_sent_again_and_arrives_once(self, took_it):
+        self.user.email = "ba-reminder@shopper-test.co"
+        self.user.save(update_fields=["email"])
+        draft = self._draft()
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, took_it
+            assert self._run(send_email=None)["failed"] == 1
+            draft.refresh_from_db()
+            assert draft.reminder_sent_at is None
+            mail.down = False
+            assert self._run(send_email=None)["sent"] == 1
+            self._run(send_email=None)
+            assert mail.to() == [self.user.email]
+        draft.refresh_from_db()
+        assert draft.reminder_sent_at is not None
+
+    @pytest.mark.parametrize("answer", [False, ConnectionRefusedError(), NO_ANSWER])
+    def test_a_refused_reminder_is_tried_three_times(self, answer, caplog):
+        assert self._tries(answer, runs=2) == (2, False)
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+        WalkupRecapDraft.objects.all().delete()
+        self.sent = []
+        assert self._tries(answer, runs=5) == (3, True)
+        [told] = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert told.startswith("Gave up on the reminder")
 
     def test_recent_draft_inside_grace_is_not_reminded(self):
         self._draft(hours_ago=1)

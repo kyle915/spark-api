@@ -67,7 +67,7 @@ class Command(BaseCommand):
         )
         if not result.get("ok"):
             self.stdout.write(self.style.ERROR(f"FAILED: {result}"))
-            return
+            raise CommandError(f"The sheet was not updated: {result.get('error')}")
 
         self.stdout.write(f"  rows={result['rows']} columns={result['columns']}")
         if result.get("dry_run"):

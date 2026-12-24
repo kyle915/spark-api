@@ -393,7 +393,7 @@ class TestTorchRetailStateRouting(EventsGraphQLTestCase):
             def __init__(self, **kwargs):
                 captured.append(kwargs)
 
-            def send(self):
+            def send_now(self):
                 return None
 
         with (
@@ -427,7 +427,7 @@ class TestTorchRetailStateRouting(EventsGraphQLTestCase):
             def __init__(self, **kwargs):
                 captured.append(kwargs)
 
-            def send(self):
+            def send_now(self):
                 return None
 
         with (

@@ -1045,10 +1045,12 @@ class TestBaLeaderboardUpgrades:
             patch("events.retailer_aliases.accepted_alias_map", return_value={}),
             patch("recaps.tenant_ba_leaderboard.AmbassadorEvent.objects.filter", return_value=ae_qs),
             patch("recaps.tenant_ba_leaderboard.Attendance.objects.filter", return_value=att_qs),
+            patch("recaps.tenant_ba_leaderboard.late_people", return_value=set()) as late,
             patch("recaps.tenant_ba_leaderboard.timezone.now", return_value=now),
         ):
             entries = tenant_ba_leaderboard(tenant_id=50, approved_only=True)
 
+        late.assert_called_once_with(past_start - timedelta(days=1))
         by_id = {e["ba_id"]: e for e in entries}
         alice = by_id[10]
         bob = by_id[20]

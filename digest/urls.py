@@ -3,8 +3,8 @@ URL config for the digest app's internal cron endpoints.
 
 Mounted at `/internal/cron/` from `config/urls.py`. Each endpoint
 guards itself with `X-Cron-Secret`; see `cron_views.py` for the
-secret check. Every hit is wrapped to record a CronRun heartbeat
-(skipping auth denials) so System Health can show what actually fired.
+secret check. Every hit is wrapped to record a CronRun heartbeat so System
+Health can show what actually fired (``job_ran`` says which hits count).
 """
 
 import functools
@@ -14,7 +14,9 @@ from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 
 from pilot.cron_views import PILOT_CRON_VIEWS
+from utils.error_monitor import current_job
 
+from .cron_core import job_ran
 from .cron_views import _registered_views
 from .models import record_cron_run
 from .rollup_cron_views import ROLLUP_VIEWS
@@ -29,24 +31,26 @@ def _heartbeat(name, view_callable):
         async def wrapped(request, *args, **kwargs):
             from utils.db import run_offthread
 
-            response = await view_callable(request, *args, **kwargs)
-            # Skip auth denials (401/403) — those are "someone hit it without the
-            # secret", not a real run of the job.
-            status = getattr(response, "status_code", 0)
-            if status not in (401, 403):
-                await run_offthread(record_cron_run, name, status=status)
+            job = current_job.set(name)
+            try:
+                response = await view_callable(request, *args, **kwargs)
+            finally:
+                current_job.reset(job)
+            if job_ran(request, response):
+                await run_offthread(record_cron_run, name, status=response.status_code)
             return response
 
         return wrapped
 
     @functools.wraps(view_callable)
     def wrapped(request, *args, **kwargs):
-        response = view_callable(request, *args, **kwargs)
-        # Skip auth denials (401/403) — those are "someone hit it without the
-        # secret", not a real run of the job.
-        status = getattr(response, "status_code", 0)
-        if status not in (401, 403):
-            record_cron_run(name, status=status)
+        job = current_job.set(name)
+        try:
+            response = view_callable(request, *args, **kwargs)
+        finally:
+            current_job.reset(job)
+        if job_ran(request, response):
+            record_cron_run(name, status=response.status_code)
         return response
 
     return wrapped

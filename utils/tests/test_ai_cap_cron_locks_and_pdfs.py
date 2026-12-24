@@ -349,9 +349,10 @@ def test_recap_quality_custom_load_omits_unused_custom_field_value_prefetch():
 
 def test_cloud_scheduler_check_cron_health_and_cloud_run_timeout():
     by_id = {spec.job_id: spec for spec in sync_cloud_scheduler.SCHEDULED_JOBS}
-    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 54
+    assert len(sync_cloud_scheduler.SCHEDULED_JOBS) == 48
 
-    # 3 newly shipped crons registered in both Cloud Scheduler and check_cron_health
+    # Known to the scheduler script, but the owner keeps them off, so nothing
+    # expects them to run.
     for slug in (
         "send-overdue-invoice-reminders",
         "generate-faq-proposals",
@@ -359,11 +360,8 @@ def test_cloud_scheduler_check_cron_health_and_cloud_run_timeout():
     ):
         assert slug in by_id
         assert by_id[slug].slug == slug
-        assert slug in EXPECTED_MAX_HOURS
-
-    assert EXPECTED_MAX_HOURS["send-overdue-invoice-reminders"] >= 72
-    assert EXPECTED_MAX_HOURS["check-pilot-lifecycle"] == 30
-    assert EXPECTED_MAX_HOURS["generate-faq-proposals"] == 8 * 24
+        assert slug in sync_cloud_scheduler.LEFT_ON_GITHUB
+        assert slug not in EXPECTED_MAX_HOURS
 
     # refresh-product-knowledge uses action=refresh_all (never action=list)
     rpk_params = dict(by_id["refresh-product-knowledge"].query_params)

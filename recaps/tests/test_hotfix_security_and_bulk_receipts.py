@@ -79,7 +79,6 @@ def test_check_cron_health_watches_saved_view_digests_and_core_crons():
         "send-saved-view-digests",
         "shift-ops-tick",
         "noshow-cascade",
-        "no-show-alerts",
         "read-recap-receipts",
         "read-shelf-photos",
         "score-recap-photos",

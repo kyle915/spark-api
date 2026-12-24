@@ -512,12 +512,11 @@ def test_all_backend_workflows_have_permissions_and_no_unsafe_run_interpolation(
                         r"\$\{\{[^}]*(inputs\.|secrets\.|github\.event\.)", line
                     ), f"Unsafe run interpolation in {path}:{idx}"
 
-    # The 4 paused schedules must stay commented out on develop before syncing to main
+    # These schedules must stay off on develop before syncing to main
     for paused in (
         "check-cron-health.yml",
         "daily-admin-digest.yml",
-        "daily-new-gig-digest.yml",
-        "daily-recap-reminders.yml",
+        "daily-retail-rollup.yml",
     ):
         text = open(
             os.path.join(repo_root, ".github", "workflows", paused),

@@ -295,7 +295,6 @@ def _load_yaml(path: Path) -> dict | None:
 
 def test_ai_batch_overnight_workflow_yaml_is_valid_and_dry_run_safe():
     wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert "schedule:" in wf_text
     assert "workflow_dispatch:" in wf_text
     assert "INTERNAL_CRON_SECRET" in wf_text
     assert "X-Cron-Secret" in wf_text
@@ -308,7 +307,7 @@ def test_ai_batch_overnight_workflow_yaml_is_valid_and_dry_run_safe():
         # YAML 1.1 parsers convert bare `on` into boolean True (JSON string "true").
         triggers = doc.get("on") or doc.get(True) or doc.get("true")
         assert isinstance(triggers, dict)
-        assert "schedule" in triggers and triggers["schedule"]
+        assert "schedule" not in triggers  # the owner keeps it off
         inputs = triggers["workflow_dispatch"]["inputs"]
         assert inputs["dry_run"]["default"] == "true"
         assert inputs["job"]["options"] == [

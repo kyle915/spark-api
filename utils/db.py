@@ -33,7 +33,7 @@ import os
 from functools import wraps
 from typing import Any, Callable, TypeVar
 
-from django.db import connection, connections
+from django.db import InterfaceError, OperationalError, connection, connections
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,21 @@ def close_thread_connections() -> None:
             conn.close()
         except Exception:
             logger.debug("Failed closing worker-thread DB connection", exc_info=True)
+
+
+def write_through_a_drop(write: Callable[..., _T], **values: Any) -> _T:
+    """Run one small write, and once more on a new connection if this one died.
+
+    For a write that follows a slow call to another service: the database may
+    have closed the connection meanwhile. It must be safe to run twice.
+    """
+    try:
+        return write(**values)
+    except (InterfaceError, OperationalError):
+        if connection.in_atomic_block:
+            raise
+        connection.close()
+        return write(**values)
 
 
 def fresh_db_connection(fn: Callable[..., _T]) -> Callable[..., _T]:

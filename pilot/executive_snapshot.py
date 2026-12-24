@@ -30,6 +30,8 @@ from pilot.models import ExecutiveSnapshotConfig
 from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.report_mail import over_daily_limit
 from tenants.models import Tenant, parse_recipient_emails
+from utils.mailer import may_have_gone_out
+from utils.send_once import ALREADY_SENT, NO_ANSWER_NOTE, SENT, NotAccepted, send_once
 
 logger = logging.getLogger(__name__)
 
@@ -939,7 +941,34 @@ def send_executive_snapshot_email(
         pdf_bytes=pdf_bytes,
         pdf_filename=filename,
     )
-    sent = mailer.send_now()
+    note = "Mail provider did not accept delivery."
+    try:
+        if override_email:
+            sent = mailer.send_now()
+        else:
+            result = send_once(
+                "executive_snapshot",
+                month_key,
+                mailer.send_now,
+                tenant_id=tenant.id,
+                again=force,
+            )
+            if result == ALREADY_SENT:
+                return {
+                    "status": "skipped_already_sent",
+                    "recipients": recipients,
+                    "month_key": month_key,
+                }
+            sent = result == SENT
+    except NotAccepted:
+        sent = False
+    except Exception as exc:
+        # A person who pressed Send (always with ``force``) reads the error instead.
+        if override_email or force or not may_have_gone_out(exc):
+            raise
+        # The next run of the day sends it as the same email: no second copy.
+        logger.exception("Executive Snapshot may have gone out, tenant=%s", tenant.id)
+        sent, note = False, NO_ANSWER_NOTE
     now = timezone.now()
     if sent is True:
         if not override_email:
@@ -966,7 +995,7 @@ def send_executive_snapshot_email(
 
     if not override_email:
         cfg.last_send_status = "failed"
-        cfg.last_send_error = "Mail provider did not accept delivery."
+        cfg.last_send_error = note
         cfg.save(update_fields=["last_send_status", "last_send_error", "updated_at"])
     return {
         "status": "failed",
@@ -987,8 +1016,8 @@ def run_monthly_executive_snapshots(
 ) -> dict[str, Any]:
     """Run the 1st-of-month Executive Snapshot job across all opted-in active brands.
 
-    A brand whose snapshot cannot be built is marked failed and the rest still
-    go out. Its month is not marked sent, so the next run tries it again.
+    A brand whose snapshot cannot be built or sent is marked failed and the rest
+    still go out. Its month is not marked sent, so the next run tries it again.
     """
     qs = ExecutiveSnapshotConfig.objects.select_related("tenant").filter(
         enabled=True,
@@ -1019,7 +1048,7 @@ def run_monthly_executive_snapshots(
             res = {"status": "failed", "error": str(exc)[:240]}
             if not dry_run:
                 cfg.last_send_status = "failed"
-                cfg.last_send_error = "The snapshot could not be built."
+                cfg.last_send_error = "The snapshot could not be built or sent."
                 cfg.save(
                     update_fields=["last_send_status", "last_send_error", "updated_at"]
                 )

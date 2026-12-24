@@ -27,10 +27,9 @@ run; ``--dry-run`` prints the plan and sends/stamps nothing.
 
 The admin straggler digest to the Ignite list is OPT-IN (``--digest``).
 It fired every 6 hours and mostly repeated the same names, so it was
-switched off 2026-08-12 at Kyle's request. The BA-facing welcome emails
-still run on schedule — those are what actually get BAs activated. Prod:
-ActivationAutopilotView (/internal/cron/activation-autopilot) + the
-activation-autopilot workflow (every 6h + manual dispatch).
+switched off 2026-08-12 at Kyle's request. Prod: ActivationAutopilotView
+(/internal/cron/activation-autopilot). No longer scheduled: the emails lead to
+the phone app, which is retired.
 """
 
 from __future__ import annotations

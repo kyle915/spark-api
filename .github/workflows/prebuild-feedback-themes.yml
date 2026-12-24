@@ -36,7 +36,7 @@ jobs:
           fi
           STATUS="000"
           for ATTEMPT in 1 2 3; do
-            STATUS=$(curl -sS --max-time 840 -o /tmp/cron-response.json -w '%{http_code}' -X POST "$CRON_URL?dry_run=$DRY_RUN&tenant=$TENANT&max_seconds=150" -H "X-Cron-Secret: $CRON_SECRET") || STATUS="000"
+            STATUS=$(curl -sS --max-time 840 -o /tmp/cron-response.json -w '%{http_code}' -X POST "$CRON_URL?dry_run=$DRY_RUN&tenant=$TENANT&max_seconds=400" -H "X-Cron-Secret: $CRON_SECRET") || STATUS="000"
             echo "Attempt $ATTEMPT -> HTTP $STATUS"
             if [ "$STATUS" = "200" ] || [ "$STATUS" = "400" ] || [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ] || [ "$STATUS" = "504" ]; then
               break

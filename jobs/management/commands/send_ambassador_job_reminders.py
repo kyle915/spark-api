@@ -12,8 +12,11 @@ Idempotency + safety:
   * Dedup is the existing per-reminder timestamp columns on AmbassadorJob
     (reminder_sent_at / reminder_3h_sent_at / reminder_15m_sent_at /
     reminder_end_15m_sent_at). We only pick rows where the column is NULL, and
-    the underlying sender stamps it after a successful send — so each reminder
-    goes out at most once.
+    the underlying sender stamps it BEFORE it sends and takes the stamp back
+    if nothing went out — so each reminder goes out at most once, even when
+    two passes overlap.
+  * A shift that starts within 3 hours gets the 3h email only. Someone booked
+    that late used to get the 24h and the 3h email in the same pass.
   * FIRST-RUN SAFETY: the three "before" reminders select only FUTURE shifts
     (start_time > now), so a first run can never blast historical shifts. The
     "after-end" reminder is bounded to shifts that ended within the last
@@ -21,8 +24,8 @@ Idempotency + safety:
     shifts whose column is still NULL.
   * The senders re-validate (status still approved/accepted, event not
     cancelled, still unsent) and send INLINE — no worker needed.
-  * A 24h/3h email that fails is not stamped; the next pass tries again, up
-    to REMINDER_EMAIL_MAX_ATTEMPTS tries per reminder.
+  * A 24h/3h email that fails is tried again later, up to
+    REMINDER_EMAIL_MAX_ATTEMPTS tries per reminder (jobs.tasks).
 
 Dry-run (default OFF): ``--dry-run`` reports how many rows WOULD fire per
 reminder and sends/stamps nothing.
@@ -38,7 +41,7 @@ from events.cancelled import active_event_q
 from jobs.models import AmbassadorJob
 from jobs.tasks import (
     REMINDER_ALLOWED_STATUS_SLUGS,
-    REMINDER_EMAIL_MAX_ATTEMPTS,
+    reminder_email_due_q,
     send_ambassador_job_24h_reminder,
     send_ambassador_job_3h_reminder,
     send_ambassador_job_15m_reminder_push,
@@ -108,9 +111,9 @@ class Command(BaseCommand):
             (
                 "24h",
                 emails.filter(
+                    reminder_email_due_q("reminder_24h_attempts", now),
                     reminder_sent_at__isnull=True,
-                    reminder_24h_attempts__lt=REMINDER_EMAIL_MAX_ATTEMPTS,
-                    job__event__start_time__gt=now,
+                    job__event__start_time__gt=now + datetime.timedelta(hours=3),
                     job__event__start_time__lte=now + datetime.timedelta(hours=24),
                 ),
                 send_ambassador_job_24h_reminder,
@@ -118,8 +121,8 @@ class Command(BaseCommand):
             (
                 "3h",
                 emails.filter(
+                    reminder_email_due_q("reminder_3h_attempts", now),
                     reminder_3h_sent_at__isnull=True,
-                    reminder_3h_attempts__lt=REMINDER_EMAIL_MAX_ATTEMPTS,
                     job__event__start_time__gt=now,
                     job__event__start_time__lte=now + datetime.timedelta(hours=3),
                 ),

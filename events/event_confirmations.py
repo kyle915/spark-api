@@ -56,7 +56,8 @@ from tenants.capabilities import (
     tenant_prefers_legacy_confirmation_products,
 )
 from tenants.models import Tenant
-from utils.mailer import Envelope, Mailer
+from utils.mailer import Envelope, Mailer, may_have_gone_out
+from utils.send_once import until_answered
 from utils.stored_links import BRAND_HELP_FOLDERS, healed_link
 
 logger = logging.getLogger(__name__)
@@ -772,11 +773,19 @@ class EventConfirmationMailer(Mailer):
 # Sending — at-most-once per (confirmation, stage)
 # ---------------------------------------------------------------------------
 
+# For staff, when nobody knows whether a booked email arrived.
+NO_ANSWER_NOTE = (
+    "The mail service did not answer, so the email may not have arrived. Please check."
+)
+
+
 @dataclass
 class SendResult:
     stage: str
     sent: bool
     reason: str = ""
+    # Handed over, but the mail service did not answer.
+    unsure: bool = False
 
     def __bool__(self) -> bool:  # truthy only when an email actually left
         return self.sent
@@ -799,8 +808,13 @@ def send_confirmation_stage(
     lost email (process dies between claim and send) for never double-emailing
     a BA, which is the right way round for a job that runs every 15 minutes.
 
-    A send that fails leaves ``sent_at`` NULL with the error recorded, so the
-    next sweep retries it until ``MAX_ATTEMPTS`` rather than dropping it.
+    A send that fails leaves ``sent_at`` NULL with the error recorded, so a
+    later sweep retries it until ``MAX_ATTEMPTS`` rather than dropping it. That
+    includes a reminder that may have gone out all the same: the mail service
+    knows the same words for the same email, so it arrives once, and a shift that
+    was corrected in between is a new email. No sweep retries the booked
+    email, so there it counts as sent, with a note in ``last_error``, and staff
+    are told to check.
     """
     if dry_run:
         return SendResult(stage=stage, sent=False, reason="dry-run")
@@ -834,8 +848,23 @@ def send_confirmation_stage(
     try:
         # send_now, not send(): there is no Redis/RQ on Cloud Run, so the queue
         # path would fall back to inline anyway — this just says so plainly.
-        accepted = mailer_class(confirmation, stage).send_now()
-    except Exception as exc:  # noqa: BLE001 — recorded, retried next sweep
+        with until_answered("event_confirmation_email", str(row.pk)):
+            accepted = mailer_class(confirmation, stage).send_now()
+    except Exception as exc:  # noqa: BLE001 — recorded, retried on a later sweep
+        # An error in the log is what staff are emailed about (utils.error_monitor).
+        if may_have_gone_out(exc) and stage == EventConfirmation.STAGE_BOOKED:
+            logger.exception(
+                "Nobody knows whether the booked email arrived: event "
+                "confirmation=%s. Please check.",
+                confirmation.id,
+            )
+            now = timezone.now()
+            EventConfirmationSend.objects.filter(pk=row.pk).update(
+                sent_at=now,
+                last_error=f"{NO_ANSWER_NOTE} {exc}"[:2000],
+                updated_at=now,
+            )
+            return SendResult(stage=stage, sent=True, unsure=True)
         logger.exception(
             "event confirmation send failed confirmation=%s stage=%s",
             confirmation.id, stage,
@@ -853,6 +882,11 @@ def send_confirmation_stage(
         EventConfirmationSend.objects.filter(pk=row.pk).update(
             last_error=error, updated_at=timezone.now()
         )
+        if row.attempts >= EventConfirmationSend.MAX_ATTEMPTS:
+            # Staff get this one by email (utils.error_monitor).
+            logger.error(
+                "Giving up on event confirmation=%s stage=%s", confirmation.id, stage
+            )
         return SendResult(stage=stage, sent=False, reason=f"error: {error}")
 
     EventConfirmationSend.objects.filter(pk=row.pk).update(
@@ -863,6 +897,19 @@ def send_confirmation_stage(
         confirmation.id, stage,
     )
     return SendResult(stage=stage, sent=True)
+
+
+def booked_email_unsure(confirmation: EventConfirmation) -> bool:
+    """Nobody knows whether the booked email arrived (``NO_ANSWER_NOTE``)."""
+    return (
+        EventConfirmationSend.objects.filter(
+            confirmation_id=confirmation.pk,
+            stage=EventConfirmation.STAGE_BOOKED,
+            sent_at__isnull=False,
+        )
+        .exclude(last_error="")
+        .exists()
+    )
 
 
 def build_cancellation_context(confirmation: EventConfirmation) -> dict:
@@ -937,6 +984,11 @@ def send_cancellation_email(confirmation: EventConfirmation) -> None:
 # The sweep's queryset
 # ---------------------------------------------------------------------------
 
+# How long to wait after the first and the second failed try, so that a short
+# outage does not use up all the tries. A run can start a little early.
+RETRY_AFTER = {1: timedelta(minutes=9), 2: timedelta(minutes=29)}
+
+
 def due_reminders(now: datetime | None = None, *, grace_hours: int = 6):
     """(confirmation, stage) pairs whose reminder is due but unsent.
 
@@ -955,7 +1007,7 @@ def due_reminders(now: datetime | None = None, *, grace_hours: int = 6):
     Excluded: shifts already started, cancelled rows, rows tied to a cancelled
     or deleted demo, rows whose sender opted out of reminders, and any
     (confirmation, stage) already sent or out of tries. A stage whose send
-    failed is due again on the next sweep, inside the same grace window.
+    failed is due again after ``RETRY_AFTER``, inside the same grace window.
     """
     now = now or timezone.now()
 
@@ -984,11 +1036,15 @@ def due_reminders(now: datetime | None = None, *, grace_hours: int = 6):
 
     # One query for every stage already spoken for, so the per-row check below
     # is a set lookup rather than N queries. The one exception is a try that
-    # FAILED (unsent, error recorded) with tries left: that is due again, so
-    # the next sweep retries it instead of the BA never getting the email.
+    # FAILED (unsent, error recorded) with tries left: that is due again after
+    # a wait, instead of the BA never getting the email.
     # send_confirmation_stage enforces the cap again under its row lock.
+    waited = Q()
+    for tries, wait in RETRY_AFTER.items():
+        waited |= Q(attempts=tries, updated_at__lte=now - wait)
     retryable = (
-        Q(sent_at__isnull=True)
+        waited
+        & Q(sent_at__isnull=True)
         & Q(attempts__lt=EventConfirmationSend.MAX_ATTEMPTS)
         & ~Q(last_error="")
     )

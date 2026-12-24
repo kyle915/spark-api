@@ -27,7 +27,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from asgiref.sync import sync_to_async
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connection
 from django.test import Client, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -316,7 +316,7 @@ class TestGeocodeEventsCommand(EventsGraphQLTestCase):
         # The surveyed column is NOT touched — distance checks read it.
         ev.refresh_from_db()
         assert not ev.coordinates
-        assert log.startswith("Google geocoding: working.")
+        assert "Google geocoding: working." in log
         assert f"event {ev.id} tenant {self.tenant.id}: found" in log
         assert "Done: 1 found" in log
         assert event_map_point(ev) == (40.7614, -73.9836, "geocoded")
@@ -385,7 +385,10 @@ class TestGeocodeEventsCommand(EventsGraphQLTestCase):
     def test_stops_asking_after_repeated_failures(self):
         for n in range(6):
             self._event(address=f"{100 + n} Main St, Austin, TX 78701")
-        _log, mock = self._run(lookup=(geocoding.ERROR, None, "HTTP 500"))
+        with patch(STATUS_PATH, return_value=""), patch(
+            LOOKUP_PATH, return_value=(geocoding.ERROR, None, "HTTP 500")
+        ) as mock, pytest.raises(CommandError, match="lookups are failing"):
+            call_command("geocode_events", stdout=StringIO())
 
         assert mock.call_count == 3
         assert not EventMapPoint.objects.exists()

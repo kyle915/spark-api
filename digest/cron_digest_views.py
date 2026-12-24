@@ -18,7 +18,7 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from digest.cron_core import _check_secret
+from digest.cron_core import _check_secret, locked_answer
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +29,10 @@ def _call_command(*args, **kwargs):
     return cron_views.call_command(*args, **kwargs)
 
 
-def _cron_advisory_lock(lock_name: str):
+def _cron_advisory_lock(lock_name: str, **options: bool):
     from digest import cron_views
 
-    return cron_views.cron_advisory_lock(lock_name)
+    return cron_views.cron_advisory_lock(lock_name, **options)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -172,7 +172,7 @@ class SendExecutiveSummaryView(View):
             cmd_args.extend(["--tenant-id", str(tenant_id)])
 
         out = io.StringIO()
-        with _cron_advisory_lock("send-executive-summary") as acquired:
+        with _cron_advisory_lock("send-executive-summary", needed=not dry_run) as acquired:
             if not acquired:
                 # The first try is still working through the brands.
                 return JsonResponse({"ok": True, "skipped": "locked"})
@@ -439,8 +439,8 @@ class SendPaymentNotificationsView(View):
 class SendDocumentExpiryRemindersView(View):
     """POST `/internal/cron/send-document-expiry-reminders`.
 
-    Fires `send_document_expiry_reminders` — pushes each BA a reminder for
-    documents expiring within N days, and marks already-expired docs.
+    Fires `send_document_expiry_reminders` — sends each BA one reminder a day
+    for documents expiring within N days, and marks already-expired docs.
 
     Body / query params (all optional):
       - days: int (default 14) — look-ahead window
@@ -486,7 +486,10 @@ class SendDocumentExpiryRemindersView(View):
 
         out = io.StringIO()
         try:
-            _call_command("send_document_expiry_reminders", *cmd_args, stdout=out)
+            with _cron_advisory_lock("send-document-expiry-reminders", needed=not dry_run) as acquired:
+                if not acquired:
+                    return locked_answer()
+                _call_command("send_document_expiry_reminders", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Document expiry reminders cron failed")
             return JsonResponse(
@@ -528,6 +531,8 @@ class SendScheduledClientReportsView(View):
         opt-in gate).
       - month: "YYYY-MM" — override the reporting month (default: prior
         complete month).
+      - resend: "1" / "true" / "yes" — send a tenant's report again although
+        it already has this month's. Requires tenant.
     """
 
     def post(self, request: HttpRequest) -> HttpResponse:
@@ -554,6 +559,11 @@ class SendScheduledClientReportsView(View):
                 )
 
         month = request.GET.get("month") or request.POST.get("month")
+        resend = _bool("resend", default=False)
+        if resend and not tenant:
+            return JsonResponse(
+                {"ok": False, "error": "resend requires tenant"}, status=400
+            )
 
         # No args -> command defaults to the prior complete month, which is
         # exactly what a 1st-of-month run wants.
@@ -564,10 +574,17 @@ class SendScheduledClientReportsView(View):
             cmd_args.extend(["--tenant", str(tenant)])
         if month:
             cmd_args.extend(["--month", str(month)])
+        if resend:
+            cmd_args.append("--resend")
 
         out = io.StringIO()
         try:
-            _call_command("send_scheduled_client_reports", *cmd_args, stdout=out)
+            with _cron_advisory_lock(
+                "send-scheduled-client-reports", needed=not (dry_run or tenant)
+            ) as acquired:
+                if not acquired:
+                    return locked_answer()
+                _call_command("send_scheduled_client_reports", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Scheduled client reports cron failed")
             return JsonResponse(
@@ -817,7 +834,10 @@ class SendAmbassadorJobRemindersView(View):
 
         out = io.StringIO()
         try:
-            _call_command("send_ambassador_job_reminders", *cmd_args, stdout=out)
+            with _cron_advisory_lock("ambassador-job-reminders", needed=not dry_run) as acquired:
+                if not acquired:
+                    return locked_answer()
+                _call_command("send_ambassador_job_reminders", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Ambassador job reminders cron failed")
             return JsonResponse(
@@ -1004,13 +1024,15 @@ class SendWalkupDraftRemindersView(View):
     async def post(self, request: HttpRequest) -> HttpResponse:
         from utils.db import run_offthread
 
-        deny = _check_secret(request)
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return await run_offthread(self._run_sync, request)
 
     async def get(self, request: HttpRequest) -> HttpResponse:
-        deny = _check_secret(request)
+        from utils.db import run_offthread
+
+        deny = await run_offthread(_check_secret, request)
         if deny is not None:
             return deny
         return JsonResponse({"ok": True, "endpoint": "walkup-draft-reminders"})
@@ -1023,7 +1045,7 @@ class SendOpenShiftAlertsView(View):
     Fires `send_open_shift_alerts` — pushes eligible BAs when a shift is
     dropped (an OpenShift opens up). Runs off-request because there's no RQ
     worker in prod and the fan-out shouldn't block the drop mutation; each
-    OpenShift is alerted exactly once (deduped via `notified_at`).
+    person is told about an OpenShift once, however often this runs.
 
     Body / query params (all optional):
       - radius_miles: float (proximity gate when the event has coordinates)
@@ -1056,19 +1078,22 @@ class SendOpenShiftAlertsView(View):
         out = io.StringIO()
         try:
             close_old_connections()
-            try:
-                _call_command("send_open_shift_alerts", *cmd_args, stdout=out)
-            except (OperationalError, InterfaceError) as db_exc:
-                # Transient Cloud SQL / Auth Proxy drop during connect or an
-                # idle recycled connection. One reconnect is enough; the GHA
-                # workflow also retries the HTTP call for longer outages.
-                logger.warning(
-                    "Open-shift alerts hit DB disconnect (%s); retrying once",
-                    db_exc,
-                )
-                close_old_connections()
-                out = io.StringIO()
-                _call_command("send_open_shift_alerts", *cmd_args, stdout=out)
+            with _cron_advisory_lock("send-open-shift-alerts", needed=not dry_run) as acquired:
+                if not acquired:
+                    return locked_answer()
+                try:
+                    _call_command("send_open_shift_alerts", *cmd_args, stdout=out)
+                except (OperationalError, InterfaceError) as db_exc:
+                    # Transient Cloud SQL / Auth Proxy drop during connect or an
+                    # idle recycled connection. One reconnect is enough; the GHA
+                    # workflow also retries the HTTP call for longer outages.
+                    logger.warning(
+                        "Open-shift alerts hit DB disconnect (%s); retrying once",
+                        db_exc,
+                    )
+                    close_old_connections()
+                    out = io.StringIO()
+                    _call_command("send_open_shift_alerts", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Open-shift alerts cron failed")
             return JsonResponse(
@@ -1112,7 +1137,8 @@ class SendClientWeeklyDigestView(View):
       - force: "1" / "true" / "yes" — send even if the week is quiet.
       - only_email: catch-up resend to ONE address already on the tenant's
         digest list. Requires tenant. Dry-run unless dry_run=false is passed.
-      - as_of: ISO datetime the digest window ends at (match a past Monday).
+      - as_of: ISO date or datetime (Pacific time unless it says otherwise)
+        the digest window ends at (match a past Monday).
     """
 
     def post(self, request: HttpRequest) -> HttpResponse:
@@ -1158,7 +1184,12 @@ class SendClientWeeklyDigestView(View):
 
         out = io.StringIO()
         try:
-            _call_command("send_client_weekly_digest", *cmd_args, stdout=out)
+            with _cron_advisory_lock(
+                "send-client-weekly-digest", needed=not (dry_run or tenant)
+            ) as acquired:
+                if not acquired:
+                    return locked_answer()
+                _call_command("send_client_weekly_digest", *cmd_args, stdout=out)
         except Exception as exc:  # noqa: BLE001 — surface to caller
             logger.exception("Client weekly digest cron failed")
             return JsonResponse(

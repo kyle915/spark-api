@@ -1,12 +1,16 @@
-"""No-Show Backup Cascade watchdog & fail-open alert dispatcher.
+"""No-show watchdog (staff only) and the backup alert a person can start.
 
-Detects:
+``evaluate_noshow_cascades`` runs on the schedule and detects:
 1. Approved shifts missing check-in ``checkin_grace_minutes`` (default 15)
    past ``event.start_time`` while the shift is still active.
 2. Approved shifts still unconfirmed within ``unconfirmed_lead_minutes``
    (default 120) before ``event.start_time``.
+It emails the company's own staff once per person and shift
+(``staffing.late_shifts``) and contacts nobody else.
 
-For each flagged shift (idempotently per ``(event, ambassador_event, reason)``):
+``trigger_noshow_cascade_for_event`` asks backups. A staff member starts it from
+the live board, or an ambassador from the check-in page. For one shift
+(idempotently per ``(event, ambassador_event, reason)``) it:
 - Atomically reserves a ``NoShowCascadeAlert`` row (``select_for_update`` on
   the event) **before** notifying anyone.
 - Pulls top-ranked backup BAs from :func:`staffing.matching.compute_smart_ba_matches`.
@@ -25,21 +29,29 @@ from typing import Any
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from ambassadors.models import Ambassador, AmbassadorEvent, Attendance
+from ambassadors.models import Ambassador, AmbassadorEvent
 from ambassadors.shift_sms import (
+    MAX_SEND_ATTEMPTS,
+    QuoSendError,
     _record_opt_out,
     normalize_us_phone,
+    quo_has_text,
     quo_says_opted_out,
     send_quo_sms,
     sms_configured,
+    text_may_have_gone_out,
 )
 from events.cancelled import active_event_q
 from events.models import Event
+from staffing.late_shifts import check_ins_on, checked_in_elsewhere, tell_staff, told_before
 from staffing.matching import compute_smart_ba_matches
 from staffing.models import NoShowCascadeAlert
-from utils.mailer import Envelope, Mailer
+from tenants.models import ARCHIVED_NAME_PREFIX
+from utils.db import write_through_a_drop
+from utils.mailer import Envelope, Mailer, may_have_gone_out
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +149,7 @@ def _send_email_fail_open(
             "recipient": to_email,
             "role": role,
             "status": "failed",
+            "may_have_gone_out": may_have_gone_out(exc),
             "detail": str(exc)[:240],
             "at": now_iso,
         }
@@ -151,7 +164,10 @@ def _send_sms_fail_open(
     now_iso: str,
     dry_run: bool,
     ambassador: Ambassador | None = None,
+    maybe_sent: tuple[str, datetime] | None = None,
 ) -> dict[str, Any]:
+    """``maybe_sent`` is an earlier text (its words, and when) that nobody knows
+    arrived. When Quo has it, that was the text and nothing more is sent."""
     normalized = normalize_us_phone(phone)
     recipient = normalized or recipient_label
     if dry_run:
@@ -194,8 +210,9 @@ def _send_sms_fail_open(
         stopped = quo_says_opted_out(normalized)
     except Exception:  # noqa: BLE001 — hold the text; fail open with audit
         logger.warning(
-            "noshow cascade: could not read Quo replies for %s",
-            recipient_label,
+            "noshow cascade: could not read Quo replies role=%s ambassador=%s",
+            role,
+            getattr(ambassador, "pk", None),
             exc_info=True,
         )
         return {
@@ -217,6 +234,29 @@ def _send_sms_fail_open(
             "detail": "Quo conversation shows STOP",
             "at": now_iso,
         }
+    if maybe_sent is not None:
+        try:
+            arrived = quo_has_text(normalized, *maybe_sent)
+        except Exception:  # noqa: BLE001 — hold the text; fail open with audit
+            logger.warning("could not look for an earlier text in Quo", exc_info=True)
+            return {
+                "channel": "sms",
+                "recipient": normalized,
+                "role": role,
+                "status": "held_maybe_sent",
+                "detail": "An earlier text may have arrived; SMS held",
+                "at": now_iso,
+            }
+        if arrived:
+            return {
+                "channel": "sms",
+                "recipient": normalized,
+                "role": role,
+                "status": "sent",
+                "detail": "Found in Quo: an earlier try did arrive",
+                "at": now_iso,
+            }
+    asked_at = timezone.now()
     try:
         msg_id = send_quo_sms(to=normalized, body=body)
         return {
@@ -229,11 +269,27 @@ def _send_sms_fail_open(
         }
     except Exception as exc:  # noqa: BLE001 — fail open with audit log
         logger.warning("noshow cascade sms failed to=%s: %s", normalized, exc)
+        if isinstance(exc, QuoSendError) and text_may_have_gone_out(exc):
+            # Quo answered with a server error. Did it take the text all the same?
+            try:
+                if quo_has_text(normalized, body, asked_at):
+                    return {
+                        "channel": "sms",
+                        "recipient": normalized,
+                        "role": role,
+                        "status": "sent",
+                        "detail": "Found in Quo after a server error",
+                        "at": now_iso,
+                    }
+            except Exception:  # noqa: BLE001 — then it stays unsure
+                logger.warning("could not look for the text in Quo", exc_info=True)
         return {
             "channel": "sms",
             "recipient": normalized,
             "role": role,
             "status": "failed",
+            "may_have_gone_out": text_may_have_gone_out(exc),
+            "answered": isinstance(exc, QuoSendError),
             "detail": str(exc)[:240],
             "at": now_iso,
         }
@@ -248,12 +304,40 @@ def _active_alert_qs(
     qs = NoShowCascadeAlert.objects.filter(
         event_id=event_id,
         trigger_reason=trigger_reason,
-    ).exclude(status=NoShowCascadeAlert.STATUS_DISMISSED)
+    )
+    # Staff can ask for backup again after dismissing an alert.
+    if trigger_reason == NoShowCascadeAlert.REASON_MANUAL:
+        qs = qs.exclude(status=NoShowCascadeAlert.STATUS_DISMISSED)
     if ambassador_event is not None:
         qs = qs.filter(ambassador_event_id=ambassador_event.id)
     else:
         qs = qs.filter(ambassador_event__isnull=True)
     return qs.order_by("-created_at")
+
+
+def _reached_nobody(alert: NoShowCascadeAlert) -> bool:
+    """True when every send was refused, so sending again repeats nothing."""
+    audit = alert.delivery_audit or []
+    return (
+        alert.status == NoShowCascadeAlert.STATUS_OPEN
+        and any(entry.get("status") == "failed" for entry in audit)
+        and not any(
+            entry.get("status") == "sent" or entry.get("may_have_gone_out")
+            for entry in audit
+        )
+    )
+
+
+def _tries(alert: NoShowCascadeAlert) -> int:
+    return max([1, *(entry.get("try", 1) for entry in alert.delivery_audit or [])])
+
+
+def _may_try_again(alert: NoShowCascadeAlert) -> bool:
+    """Staff can always ask again. Anything else gives up after a few tries."""
+    return _reached_nobody(alert) and (
+        alert.trigger_reason == NoShowCascadeAlert.REASON_MANUAL
+        or _tries(alert) < MAX_SEND_ATTEMPTS
+    )
 
 
 def trigger_noshow_cascade_for_event(
@@ -273,7 +357,8 @@ def trigger_noshow_cascade_for_event(
     Returns ``(alert_or_none, created_new, message)``.
     Idempotent by default: if an alert already exists for the same
     ``(event, ambassador_event, trigger_reason)`` (unless ``force=True``),
-    returns ``(existing, False, ...)`` without re-dispatching.
+    returns ``(existing, False, ...)`` without re-dispatching. An alert whose
+    every message was refused stays OPEN and can be sent again.
 
     Reservations are atomic: the event row is locked and an OPEN alert is
     inserted **before** any SMS/email is sent.
@@ -301,6 +386,7 @@ def trigger_noshow_cascade_for_event(
 
     reserved: NoShowCascadeAlert | None = None
     created_new = False
+    delivery_audit: list[dict[str, Any]] = []
     with transaction.atomic():
         # Serialize overlapping cron + manual triggers for this event.
         Event.objects.select_for_update().filter(pk=event.id).first()
@@ -310,14 +396,28 @@ def trigger_noshow_cascade_for_event(
                 trigger_reason=trigger_reason,
                 ambassador_event=ambassador_event,
             ).first()
-            if existing is not None:
+            if existing is not None and not _may_try_again(existing):
                 return (
                     existing,
                     False,
                     "Backup cascade alert already active for this shift.",
                 )
+            if existing is not None:
+                # Saved without the refusals, so a run that stops halfway is
+                # not taken for one that reached nobody.
+                delivery_audit = [
+                    {
+                        "channel": "retry",
+                        "status": "started",
+                        "try": _tries(existing) + 1,
+                        "at": now_iso,
+                    }
+                ]
+                existing.delivery_audit = delivery_audit
+                existing.save(update_fields=["delivery_audit", "updated_at"])
+                reserved = existing
 
-        reserved = NoShowCascadeAlert.objects.create(
+        reserved = reserved or NoShowCascadeAlert.objects.create(
             tenant_id=event.tenant_id,
             event=event,
             ambassador_event=ambassador_event,
@@ -387,7 +487,6 @@ def trigger_noshow_cascade_for_event(
         trigger_reason, trigger_reason
     )
 
-    delivery_audit: list[dict[str, Any]] = []
     for ba, snap in zip(matches, backup_snapshots, strict=False):
         amb = ambassadors_by_id.get(int(ba.get("ba_numeric_id") or 0))
         claim_url = snap.get("rescueUrl") or ""
@@ -458,6 +557,17 @@ def trigger_noshow_cascade_for_event(
     reserved.notified_backup_bas = backup_snapshots
     reserved.delivery_audit = delivery_audit
     reserved.ops_notified_emails = ops_emails
+    if _reached_nobody(reserved):
+        write_through_a_drop(
+            reserved.save,
+            update_fields=[
+                "notified_backup_bas",
+                "delivery_audit",
+                "ops_notified_emails",
+                "updated_at",
+            ],
+        )
+        return reserved, created_new, "No message could be sent. Try again."
     reserved.status = NoShowCascadeAlert.STATUS_DISPATCHED
     reserved.dispatched_at = now
     try:
@@ -501,11 +611,10 @@ def evaluate_noshow_cascades(
     checkin_grace_minutes: int = 15,
     unconfirmed_lead_minutes: int = 120,
     lookback_hours: int = 6,
-    backup_limit: int = 5,
     dry_run: bool = False,
     tenant_id: int | None = None,
 ) -> dict[str, Any]:
-    """Scan active shifts and trigger idempotent backup cascades."""
+    """Email staff once about each person who is late or has not confirmed."""
     now = now or timezone.now()
     grace = max(1, int(checkin_grace_minutes))
     lead = max(1, int(unconfirmed_lead_minutes))
@@ -513,10 +622,15 @@ def evaluate_noshow_cascades(
 
     base_qs = (
         AmbassadorEvent.objects.select_related(
-            "event", "event__tenant", "ambassador", "ambassador__user"
+            "event",
+            "event__tenant",
+            "event__timezone",
+            "ambassador",
+            "ambassador__user",
         )
         .filter(
             active_event_q(),
+            ~Q(event__tenant__name__istartswith=ARCHIVED_NAME_PREFIX),
             is_approved=True,
             event__isnull=False,
             ambassador__isnull=False,
@@ -552,48 +666,58 @@ def evaluate_noshow_cascades(
         ae.event_id for ae in (*missing_checkin_rows, *unconfirmed_rows)
     }
     checked_in_pairs: set[tuple[int, int]] = set()
+    # Web check-in keeps a separate profile per phone number, so the person
+    # booked is also here when that number checked in.
+    checked_in_phones: set[tuple[str, int]] = set()
     if all_event_ids:
-        checked_in_pairs = {
-            (int(a), int(e))
-            for a, e in Attendance.objects.filter(
-                event_id__in=all_event_ids
-            ).values_list("ambassador_id", "event_id")
-            if a is not None and e is not None
-        }
+        for amb_id, phone, event_id in check_ins_on(all_event_ids):
+            checked_in_pairs.add((int(amb_id), int(event_id)))
+            number = normalize_us_phone(phone)
+            if number:
+                checked_in_phones.add((number, int(event_id)))
+
+    def _checked_in(ae: AmbassadorEvent) -> bool:
+        person, event_id = ae.ambassador, int(ae.event.pk)
+        return (int(person.pk), event_id) in checked_in_pairs or (
+            normalize_us_phone(person.phone),
+            event_id,
+        ) in checked_in_phones
+
+    missing = [ae for ae in missing_checkin_rows if not _checked_in(ae)]
+    elsewhere = checked_in_elsewhere(missing, now)
+    flagged = [ae for ae in missing if ae.pk not in elsewhere]
+    flagged += [ae for ae in unconfirmed_rows if not _checked_in(ae)]
+
+    # Somebody already asked for backups for this booking, so staff know.
+    known = set(
+        NoShowCascadeAlert.objects.filter(
+            ambassador_event_id__in=[ae.pk for ae in flagged]
+        ).values_list("ambassador_event_id", flat=True)
+        if flagged
+        else ()
+    )
+    by_shift: dict[int, list[AmbassadorEvent]] = {}
+    for ae in flagged:
+        if ae.pk not in known:
+            by_shift.setdefault(ae.event.pk, []).append(ae)
 
     triggered = 0
-    already_alerted = 0
+    already_alerted = len(known)
     would_trigger = 0
-    alert_uuids: list[str] = []
-
-    flagged: list[tuple[AmbassadorEvent, str]] = []
-    for ae in missing_checkin_rows:
-        if (int(ae.ambassador_id), int(ae.event_id)) not in checked_in_pairs:
-            flagged.append((ae, NoShowCascadeAlert.REASON_MISSING_CHECKIN_15M))
-    for ae in unconfirmed_rows:
-        if (int(ae.ambassador_id), int(ae.event_id)) not in checked_in_pairs:
-            flagged.append((ae, NoShowCascadeAlert.REASON_UNCONFIRMED_NEAR_START))
-
-    for ae, reason in flagged:
-        alert, created, _msg = trigger_noshow_cascade_for_event(
-            event=ae.event,
-            trigger_reason=reason,
-            ambassador_event=ae,
-            backup_limit=backup_limit,
-            dry_run=dry_run,
-            now=now,
-            force=False,
-        )
+    messages_sent = 0
+    not_sent = 0
+    for late in by_shift.values():
         if dry_run:
-            if alert is not None:
-                already_alerted += 1
-            else:
-                would_trigger += 1
-        elif created and alert is not None:
-            triggered += 1
-            alert_uuids.append(str(alert.uuid))
+            new = len(late) - sum(told_before(ae) for ae in late)
+            would_trigger += new
         else:
-            already_alerted += 1
+            new, sent = tell_staff(late, now)
+            if sent:
+                triggered += new
+                messages_sent += 1
+            else:
+                not_sent += new
+        already_alerted += len(late) - new
 
     return {
         "checked_missing_checkin": len(missing_checkin_rows),
@@ -602,6 +726,7 @@ def evaluate_noshow_cascades(
         "triggered": triggered,
         "would_trigger": would_trigger,
         "already_alerted": already_alerted,
+        "messages_sent": messages_sent,
+        "not_sent": not_sent,
         "dry_run": dry_run,
-        "alert_uuids": alert_uuids,
     }

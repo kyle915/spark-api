@@ -53,9 +53,14 @@ class TestExecutiveSnapshotMonth(ClientAccessCase):
                 if number == 1:
                     self._answers(template, recap)
 
+        self.answers = {}
+
         def keep(mailer):
             self.sent.append(mailer)
-            return True
+            answer = self.answers.get(mailer.tenant_name, True)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
 
         with patch.object(ExecutiveSnapshotMailer, "send_now", keep), patch.object(
             executive_snapshot, "render_executive_snapshot_pdf", return_value=b"%PDF"
@@ -136,3 +141,58 @@ class TestExecutiveSnapshotMonth(ClientAccessCase):
         self.sent.clear()
         self._run()
         assert [mailer.tenant_name for mailer in self.sent] == [self.brand_a.name]
+
+    def _names(self):
+        names = [mailer.tenant_name for mailer in self.sent]
+        self.sent.clear()
+        return names
+
+    def test_a_refused_snapshot_fails_the_job_and_goes_out_next_time(self):
+        self.answers = {self.brand_a.name: False}
+        with pytest.raises(CommandError, match=str(self.brand_a.id)):
+            self._run()
+        assert sorted(self._names()) == sorted([self.brand_a.name, self.brand_b.name])
+        self.answers = {}
+        self._run()
+        assert self._names() == [self.brand_a.name]
+        self._run()
+        assert self._names() == []
+
+    def test_a_snapshot_without_an_answer_is_sent_again_as_the_same_one(self, caplog):
+        no_answer = TimeoutError("no answer")
+        setattr(no_answer, "may_have_gone_out", True)
+        self.answers = {self.brand_a.name: no_answer}
+        with pytest.raises(CommandError, match=str(self.brand_a.id)):
+            self._run()
+        assert len(self._names()) == 2
+        # An error is what staff are emailed about.
+        assert [r for r in caplog.records if r.levelname == "ERROR"]
+        config = ExecutiveSnapshotConfig.objects.get(tenant=self.brand_a)
+        assert "may not have arrived" in config.last_send_error
+        assert config.last_sent_month == ""
+        # Google starts the job again after a minute. That the mail service takes
+        # it for the same email is tested in utils/tests/test_send_once.py.
+        self.answers = {}
+        self._run()
+        assert self._names() == [self.brand_a.name]
+        config.refresh_from_db()
+        assert (config.last_send_error, config.last_sent_month) == ("", "2026-03")
+        self._run()
+        assert self._names() == []
+
+    def test_a_run_that_stopped_while_sending_does_not_send_it_again(self):
+        self.answers = {self.brand_b.name: KeyboardInterrupt()}
+        with pytest.raises(KeyboardInterrupt):
+            executive_snapshot.send_executive_snapshot_email(
+                self.brand_b, year=2026, month=3
+            )
+        assert self._names() == [self.brand_b.name]
+        self.answers = {}
+        self._run()
+        assert self._names() == [self.brand_a.name]
+        # A person who presses Send gets it all the same.
+        for _again in range(2):
+            executive_snapshot.send_executive_snapshot_email(
+                self.brand_b, year=2026, month=3, force=True
+            )
+        assert len(self._names()) == 2

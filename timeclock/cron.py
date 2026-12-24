@@ -54,11 +54,13 @@ class ClockLinksCronView(View):
         try:
             call_command("clock_links", stdout=out, **kwargs)
         except CommandError as exc:
-            return JsonResponse({"ok": False, "error": str(exc), "log": out.getvalue()}, status=400)
+            # The scheduled sync takes no input that could be wrong: rows failed.
+            status = 500 if kwargs.get("action") == "sync" else 400
+            return JsonResponse({"ok": False, "error": str(exc), "log": out.getvalue()}, status=status)
         except Exception as exc:  # noqa: BLE001 — surface to the workflow log
             logger.exception("clock-links cron failed")
             return JsonResponse(
                 {"ok": False, "error": type(exc).__name__, "detail": str(exc)[:500], "log": out.getvalue()},
                 status=500,
             )
-        return JsonResponse({"ok": True, "log": out.getvalue()})
+        return JsonResponse({"ok": True, "apply": kwargs["apply"], "log": out.getvalue()})

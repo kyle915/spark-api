@@ -1,5 +1,10 @@
 import base64
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import datetime
+import hashlib
+import json
 import logging
 import mimetypes
 import re
@@ -12,6 +17,7 @@ from email import encoders
 from email.mime.base import MIMEBase
 
 import django_rq
+import requests
 import resend
 from asgiref.sync import sync_to_async
 
@@ -20,7 +26,10 @@ from django.template.loader import get_template as django_get_template
 from django.template import Template
 from django_rq import job
 from django.core.mail import EmailMultiAlternatives
+from resend.exceptions import ResendError
+from resend.http_client_requests import RequestsClient
 from rq import Retry
+from urllib3.exceptions import NewConnectionError
 
 from utils import security_log
 from utils.email_suppression import filter_suppressed_recipients
@@ -31,6 +40,32 @@ from utils.queues import Queues, rq_is_enabled
 resend.api_key = settings.RESEND_API_KEY
 
 logger = logging.getLogger(__name__)
+
+
+class _Refused(RuntimeError):
+    """Resend, or a server in front of it, said no to the request (4xx)."""
+
+
+class _ResendClient(RequestsClient):
+    """The library drops the HTTP status, so a server error is raised here.
+
+    A 5xx can come from a server in between, after Resend took the email. It is
+    treated like an answer that never came: tried again with the same key, and
+    never taken as a refusal.
+    """
+
+    def request(self, method, url, headers, json=None):
+        content, status, answer_headers = super().request(method, url, headers, json)
+        if status >= 500:
+            raise RuntimeError(f"Resend answered with HTTP {status}")
+        if status >= 400 and "application/json" not in answer_headers.get(
+            "Content-Type", ""
+        ):
+            raise _Refused(f"Resend answered with HTTP {status}")
+        return content, status, answer_headers
+
+
+resend.default_http_client = _ResendClient()
 
 # RFC 2606 / docs placeholders. Resend rejects these with ValidationError
 # ("use our testing email address instead of domains like example.com") and
@@ -369,12 +404,108 @@ _RESEND_RETRY_WAITS = (1.0, 3.0)
 
 
 def _is_resend_transport_error(exc: Exception) -> bool:
-    """True when the request never got an answer (timeout, connection
-    dropped), as opposed to Resend answering with a rejection."""
+    """True when the request got no usable answer (timeout, connection
+    dropped, server error), as opposed to Resend answering with a rejection."""
     return getattr(exc, "error_type", None) == "HttpClientError"
 
 
+def _never_taken(exc: BaseException) -> bool:
+    """True when the failed request never reached Resend, or was refused."""
+    link: BaseException | None = exc
+    while link is not None:
+        if isinstance(link, (requests.ConnectTimeout, NewConnectionError, _Refused)):
+            return True
+        link = link.__cause__ or link.__context__
+    return False
+
+
+def may_have_gone_out(exc: BaseException) -> bool:
+    """True when a failed send may have reached the person anyway: Resend was
+    given the message, and its answer never came, was a server error or could
+    not be read. Sending it again could be a second copy."""
+    return bool(getattr(exc, "may_have_gone_out", False)) or (
+        isinstance(exc, ResendError)
+        and str(exc.code).startswith("5")
+        and not _never_taken(exc)
+    )
+
+
+# Resend knows a key for 24 hours. Up to this long after the first try, a second
+# one under the same key cannot become a second copy.
+SAME_MESSAGE_FOR = datetime.timedelta(hours=23)
+
+
+class OpenTries:
+    """The try of one message that got no clear answer.
+
+    ``keys`` holds the key it had at Resend, by the words of the email. The same
+    words again are the same email, so it arrives once. Other words are news (the
+    shift moved, somebody corrected the store), so they go out, and so do the
+    first words when the shift moves back after that. An email that has to arrive
+    once whatever it says needs a name instead (``same_message``).
+    """
+
+    def __init__(self, keys: dict[str, str] | None = None) -> None:
+        self.keys = dict(keys or {})
+
+
+# What ``same_message`` was given: the message now being sent.
+_message: ContextVar[str | OpenTries] = ContextVar("mail_message", default="")
+
+
+@contextmanager
+def same_message(message: str | OpenTries) -> Iterator[None]:
+    """An email sent in here is this one message, whichever run sends it.
+
+    A later run may then send it again when nobody knows whether the first one
+    arrived: within ``SAME_MESSAGE_FOR`` Resend does not deliver it twice. A
+    string names the message, and is what staff read when something is wrong
+    with it, so it holds no name or address of a person.
+    """
+    token = _message.set(message)
+    try:
+        yield
+    finally:
+        _message.reset(token)
+
+
+def _idempotency_key(params, kind: str, message: str) -> str:
+    if not message:
+        return f"spark-{uuid.uuid4()}"
+    to = ",".join(sorted(address.lower() for address in params.get("to") or []))
+    return "spark-" + hashlib.sha256(f"{message}|{kind}|{to}".encode()).hexdigest()
+
+
+def _words(params, kind: str) -> str:
+    """The same for two emails that say the same to the same people."""
+    whole = json.dumps([kind, params], sort_keys=True, default=str)
+    return hashlib.sha256(whole.encode()).hexdigest()
+
+
+def _send_id(result) -> str | None:
+    return result.get("id") if isinstance(result, dict) else getattr(result, "id", None)
+
+
 def _send_with_retry(params, kind: str = ""):
+    """Send through Resend as the message ``same_message`` was given."""
+    message = _message.get()
+    if isinstance(message, str):
+        return _hand_over(params, kind, _idempotency_key(params, kind, message), message)
+    words = _words(params, kind)
+    key = message.keys.get(words) or _idempotency_key(params, kind, "")
+    try:
+        result = _hand_over(params, kind, key, "")
+    except Exception as exc:
+        # A clear no says nothing about an earlier try, so that one stays open.
+        if may_have_gone_out(exc):
+            message.keys = {words: key}
+        raise
+    if _send_id(result):
+        message.keys = {}
+    return result
+
+
+def _hand_over(params, kind: str, key: str, message: str):
     """Send through Resend, trying again when it cannot be reached.
 
     A read timeout does not say whether Resend took the message, so every
@@ -382,19 +513,38 @@ def _send_with_retry(params, kind: str = ""):
     accept returns the first send instead of emailing the person twice.
     Rejections (bad key, invalid address) are not retried.
     """
-    options = {"idempotency_key": f"spark-{uuid.uuid4()}"}
-    for wait in _RESEND_RETRY_WAITS:
+    options = {"idempotency_key": key}
+    unsure = False
+    for wait in (*_RESEND_RETRY_WAITS, None):
         try:
             return resend.Emails.send(params, options)
         except Exception as exc:
-            if not _is_resend_transport_error(exc):
+            reason = getattr(exc, "error_type", None)
+            if reason == "invalid_idempotent_request" and message:
+                # Resend has this message from an earlier try, with other words
+                # in it (a time, a link). Staff get this one by email.
+                logger.error(
+                    "Resend already had this email (%s: %s) from an earlier try that "
+                    "got no answer, so it was not sent again. Check in Resend that the "
+                    "first one arrived.",
+                    kind,
+                    message,
+                )
+                return {"id": "sent-by-an-earlier-try"}
+            # One try without an answer is enough, whatever the last one says.
+            unsure = (
+                unsure
+                or may_have_gone_out(exc)
+                or reason == "concurrent_idempotent_requests"
+            )
+            if wait is None or not _is_resend_transport_error(exc):
+                setattr(exc, "may_have_gone_out", unsure)
                 raise
             logger.warning(
                 "Resend unreachable for kind=%s, trying again in %ss: %s",
                 kind, wait, exc,
             )
             time.sleep(wait)
-    return resend.Emails.send(params, options)
 
 
 def _email_line(envelope: Envelope, count: int, send_id) -> None:
@@ -449,10 +599,7 @@ class ResendMailDriver(MailDriver):
         # best-effort side effects of a mutation that already committed,
         # and failing the whole request over a lost email is worse than
         # the lost email.
-        send_id = (
-            result.get("id") if isinstance(result, dict)
-            else getattr(result, "id", None)
-        )
+        send_id = _send_id(result)
         if not send_id:
             logger.error(
                 "Resend send FAILED (no id in response) kind=%s to_domains=%s result=%s",
