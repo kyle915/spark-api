@@ -45,31 +45,6 @@ class TestErrorMonitor:
         assert send.call_count == 1  # second within the hour is throttled
         assert BackendErrorEvent.objects.get(signature="X:y").count == 2
 
-    @pytest.mark.parametrize("how", ["refuses", "down"])
-    def test_an_alert_that_was_not_taken_does_not_silence_the_next_for_an_hour(
-        self, settings, how
-    ):
-        settings.BACKEND_ERROR_ALERTS_ENABLED = True
-        settings.BACKEND_ERROR_ALERT_EMAILS = ["ops@shopper-test.co"]
-
-        def happens_after(minutes):
-            BackendErrorEvent.objects.update(
-                last_alerted_at=F("last_alerted_at") - timedelta(minutes=minutes)
-            )
-            report_backend_error(signature="X:y", message="m")
-            return len(mail.asked), len(mail.inbox)
-
-        with mail_service() as mail:
-            setattr(mail, how, True)
-            asked, _ = happens_after(0)
-            assert asked > 0
-            # A mail service in trouble is not asked again for every error.
-            assert happens_after(4) == (asked, 0)
-            setattr(mail, how, False)
-            assert happens_after(2) == (asked + 1, 1)
-            # That one arrived, so the hour counts from here.
-            assert happens_after(50) == (asked + 1, 1)
-
     def test_an_alert_without_an_answer_arrives_once_a_day(self, settings):
         settings.BACKEND_ERROR_ALERTS_ENABLED = True
         settings.BACKEND_ERROR_ALERT_EMAILS = ["ops@shopper-test.co"]

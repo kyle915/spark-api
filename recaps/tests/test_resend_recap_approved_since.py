@@ -731,6 +731,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
             for recap in recaps:
                 assert self._hand_over(recap) is False
             mail.down = False
+            out = io.StringIO()
             later = timezone.now() + SAME_MESSAGE_FOR + timedelta(hours=1)
             with (
                 patch("utils.send_once.timezone.now", return_value=later),
@@ -744,10 +745,13 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                     "resend_recap_approved_since",
                     since=(timezone.now() - timedelta(days=2)).date().isoformat(),
                     html_only=True,
-                    stdout=io.StringIO(),
+                    stdout=out,
                 )
             assert mail.inbox == []
-        assert all(f"legacy #{recap.id}" in str(failed.value) for recap in recaps)
+        listed = out.getvalue().split("Did not go out to everybody: ")[1]
+        for recap in recaps:
+            assert f"legacy #{recap.id}" in str(failed.value)
+            assert f"legacy #{recap.id}" in listed
 
     def test_the_command_does_not_count_a_refused_recap_as_sent(self):
         recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Refused")

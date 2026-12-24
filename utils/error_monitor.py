@@ -48,9 +48,6 @@ ALERT_MIN_INTERVAL = timedelta(hours=1)
 # somebody opens that page, so staff hear once a day. One bad hour can break every
 # page: after about this many emails in an hour, the other faults are only saved.
 PAGE_ALERT_INTERVAL = timedelta(hours=23)
-# An alert that the mail service did not take has told nobody. The next error of
-# that kind is emailed after this short while, not after an hour of silence.
-ALERT_AFTER_REFUSAL = timedelta(minutes=5)
 PAGE_ALERTS_AN_HOUR = 5
 _LAST_ALERT = " Spark sends no more of these for the next hour: look there for other errors."
 
@@ -261,12 +258,10 @@ def _save(error: dict) -> bool:
             return True
         if notice_every is None:
             more = "" if sent + 1 < PAGE_ALERTS_AN_HOUR else _LAST_ALERT
-            if _send_alert(row, more) is False:
-                # Not accepted. A page can fail for many people at once, so it
-                # waits an hour and not a day.
-                wait = ALERT_MIN_INTERVAL if page else ALERT_AFTER_REFUSAL
+            if _send_alert(row, more) is False and page:
+                # Not accepted: try again in an hour, not tomorrow.
                 BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
-                    last_alerted_at=now - every + wait
+                    last_alerted_at=now - PAGE_ALERT_INTERVAL + ALERT_MIN_INTERVAL
                 )
         elif _send_notice(row, f"alert {row.signature}, after {previous}") is False:
             # Not accepted: give the slot back, or a day would pass unheard. When

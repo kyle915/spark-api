@@ -351,6 +351,8 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(summary))
         logger.info("resend_recap_approved_since %s", summary)
         if not_sent:
+            # All of them here: whoever started the job sees a shortened error.
+            self.stdout.write("Did not go out to everybody: " + ", ".join(not_sent))
             # So the job that called this ends red. Nothing tries these again.
             raise CommandError(
                 "Did not go out to everybody. Start this again within a day and "
