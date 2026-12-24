@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -80,15 +81,25 @@ def _email_task(body: dict, notify, *, approved: bool = True, portal: bool = Fal
         content_type="application/json",
         HTTP_X_TASKS_SECRET=SECRET,
     )
+    model = models.Recap if body.get("recap_kind") == "legacy" else models.CustomRecap
+
+    def off_the_loop(*_args, **_kwargs):
+        # The queue is asked over the network, so never on the server's event loop.
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return True
+
     manager = MagicMock()
     manager.select_related.return_value.get.return_value = SimpleNamespace(
         id=1443, approved=approved
     )
     with override_settings(CLOUD_TASKS_SECRET=SECRET), patch.object(
-        models.CustomRecap, "objects", manager
+        model, "objects", manager
     ), patch("recaps.mutations._notify_recap_approved_to_rmm_or_clients", notify), patch(
         "recaps.mutation_parts.notify.is_torch_portal_recap", return_value=portal
-    ), patch("utils.cloud_tasks.enqueue", return_value=True) as queue:
+    ), patch("recaps.aggregates.put_away", return_value=False), patch(
+        "recaps.mutations._ensure_recap_pdf_for_notify", AsyncMock()
+    ), patch("utils.cloud_tasks.enqueue", side_effect=off_the_loop) as queue:
         response = async_to_sync(recap_approved_notify_view)(request)
     assert response.status_code == 200
     queued = [
@@ -98,15 +109,17 @@ def _email_task(body: dict, notify, *, approved: bool = True, portal: bool = Fal
     return notify.await_count, queued
 
 
-def test_a_refused_recap_email_is_tried_again_later_and_then_given_to_staff():
-    body: dict = {}
+@pytest.mark.parametrize("kind", ["legacy", "custom"])
+@pytest.mark.parametrize("html_only", [True, False])
+def test_a_refused_recap_email_is_tried_again_later_and_then_given_to_staff(kind, html_only):
+    body: dict = {"recap_kind": kind, "html_only": html_only}
     waits = []
     for _try in RECAP_EMAIL_WAITS:
         tried, queued = _email_task(body, AsyncMock(return_value=False))
         assert tried == 1
         ((path, body, wait),) = queued
         assert path == "/api/tasks/recap-approved-notify"
-        assert (body["recap_id"], body["recap_kind"], body["html_only"]) == (1443, "custom", True)
+        assert (body["recap_id"], body["recap_kind"], body["html_only"]) == (1443, kind, html_only)
         waits.append(wait)
     assert tuple(waits) == RECAP_EMAIL_WAITS
 
