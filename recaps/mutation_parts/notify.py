@@ -1,4 +1,5 @@
 """Approve-notify + recap data-quality helpers."""
+import hashlib
 import logging
 import re
 from typing import Any
@@ -31,7 +32,13 @@ from recaps.mutation_parts.pdf_helpers import (
 )
 from tenants.models import Role, Tenant, TenantedUser
 from utils.cloud_tasks import enqueue
-from utils.mailer import is_placeholder_recipient_email, same_message
+from utils.db import write_through_a_drop
+from utils.mailer import (
+    _is_placeholder_resend_rejection,
+    is_placeholder_recipient_email,
+    may_have_gone_out,
+    same_message,
+)
 from utils.onesignal import OneSignalError, one_signal_client
 
 User = get_user_model()
@@ -407,15 +414,69 @@ def _collect_recap_approved_recipients(
     return recipients, reply_to_email
 
 
-def _send_recap_approved(
-    mailer: RecapApprovedNotificationMailer, message: str
+# The kind of the entries that say who was sent which recap (utils.send_once).
+RECAP_READY = "recap_ready"
+
+
+def _send_recap_ready(
+    mailer: RecapApprovedNotificationMailer,
+    recap: models.Recap | models.CustomRecap,
+    email: str,
+    *,
+    again: bool = False,
 ) -> bool | None:
-    """Send one person's email. Under the same ``message`` a later try of an
-    email the provider did take is not delivered a second time."""
-    if not message:
-        return mailer.send()
-    with same_message(message):
-        return mailer.send()
+    """Send one person's "your recap is ready", once, and write down how it went.
+
+    True when it was sent, now or by an earlier try. False when it was refused,
+    or got no answer: a later try may send it. None when this person is not to be
+    emailed. A clear no makes the next try a new email, because the provider may
+    keep its no under the old one. Without an answer the next try is the same
+    email, which cannot arrive twice.
+    """
+    from utils.abuse.models import AuditLogEntry
+    from utils.send_once import claim, not_sure
+
+    # No address in here: staff read this name when something is wrong.
+    person = hashlib.sha256(email.strip().lower().encode()).hexdigest()[:16]
+    entry = claim(
+        RECAP_READY,
+        f"{type(recap).__name__}:{recap.pk}:{person}",
+        tenant_id=getattr(recap_tenant(recap), "id", None),
+        again=again,
+    )
+    if entry is None:
+        # Sent before. Or nobody knows, for a day: then staff were told just now.
+        return True
+    row_pk, before = entry.pk, dict(entry.params)
+    # Not known until there is an answer, also when this run is cut off here.
+    not_sure(entry)
+
+    def write_down(success: bool, params: dict, why: str = "") -> None:
+        row = AuditLogEntry.objects.filter(pk=row_pk)
+        if not success:
+            # Another run may have sent it in the meantime.
+            row = row.filter(success=False)
+        write_through_a_drop(row.update, success=success, params=params, detail=why)
+
+    try:
+        with same_message(f"{RECAP_READY} {entry.operation}, {before['message']}"):
+            accepted = mailer.send_now()
+    except Exception as exc:
+        if may_have_gone_out(exc):
+            logger.warning(
+                "No answer for the recap-approved email of recap=%s", recap.pk, exc_info=True
+            )
+            return False
+        write_down(False, before, type(exc).__name__)
+        if _is_placeholder_resend_rejection(exc):
+            # Such an address never takes mail.
+            return None
+        raise
+    if accepted:
+        write_down(True, before)
+        return True
+    write_down(False, before, "Not accepted." if accepted is False else "Not to be emailed.")
+    return accepted
 
 
 async def _notify_recap_approved_to_rmm_or_clients(
@@ -426,9 +487,9 @@ async def _notify_recap_approved_to_rmm_or_clients(
 ) -> bool | None:
     """Email the people who hear about this approved recap.
 
-    Returns False when the mail provider took none of the emails. The recap is
-    then not stamped, so a later try can send it. True when somebody was sent
-    it, None when there was nobody to send it to.
+    Returns False when somebody's email did not go out. The recap is then not
+    stamped, and a later try emails only the people who did not get it. True when
+    everybody was sent it, None when there was nobody to send it to.
 
     ``again`` is for staff who ask for another copy on purpose.
     """
@@ -454,8 +515,7 @@ async def _notify_recap_approved_to_rmm_or_clients(
         None if html_only else await _resolve_recap_pdf_attachment(recap)
     )
 
-    message = "" if again else f"recap ready, {type(recap).__name__} {recap.pk}"
-    delivered = refused = 0
+    delivered = missed = 0
     for email, first_name in recipients:
         mailer = RecapApprovedNotificationMailer(
             recap=recap,
@@ -465,7 +525,9 @@ async def _notify_recap_approved_to_rmm_or_clients(
             attachments=attachments,
         )
         try:
-            accepted = await sync_to_async(_send_recap_approved)(mailer, message)
+            accepted = await sync_to_async(_send_recap_ready)(
+                mailer, recap, email, again=again
+            )
         except Exception:
             logger.exception(
                 "Failed to send recap-approved email for recap=%s",
@@ -473,40 +535,26 @@ async def _notify_recap_approved_to_rmm_or_clients(
             )
             accepted = False
         if accepted is False:
-            refused += 1
-        elif accepted is not None:
+            missed += 1
+        elif accepted:
             delivered += 1
         # None: this person is not to be emailed (muted, suppressed).
 
-    if refused and not delivered:
-        # Nobody got the mail (provider outage, bad credentials). Leave
-        # client_notified_at empty: every other path short-circuits on the
-        # stamp, so stamping here would mean the client never hears about
-        # this recap and nothing retries.
+    if missed:
+        # Every other path stops at the stamp, so it stays empty: stamped, the
+        # people who were missed would never hear about this recap.
         logger.error(
-            "Recap-approved email reached none of %d recipient(s) for "
-            "recap=%s model=%s; left unstamped so a retry can send it",
+            "Recap-approved email did not go out to %d of %d recipient(s) for "
+            "recap=%s model=%s; left unstamped so a retry can send it to them",
+            missed,
             len(recipients),
             getattr(recap, "id", None),
             type(recap).__name__,
         )
         return False
-    if refused:
-        logger.error(
-            "Recap-approved email was refused for %d of %d recipient(s) of "
-            "recap=%s model=%s. The others got it, so it is not sent again "
-            "by itself",
-            refused,
-            len(recipients),
-            getattr(recap, "id", None),
-            type(recap).__name__,
-        )
     if not delivered:
         await sync_to_async(stamp_client_notified)(recap, reason="nobody-to-email")
         return None
-
-    # Stamp once anyone got it, even if some recipients failed, so a
-    # catch-up cannot re-spam the ones that already got mail.
     await sync_to_async(stamp_client_notified)(recap, reason="sent")
     return True
 

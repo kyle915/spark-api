@@ -17,10 +17,10 @@ Security posture (mirrors `digest/cron_views.py`):
 
 This endpoint sends emails. To avoid Cloud Tasks retrying and re-sending
 duplicate emails, we ALWAYS return HTTP 200 once we've *attempted* the notify
-(any error is caught + logged here). When the mail provider took none of the
-emails, the endpoint queues the same recap again itself, later and only a few
-times (`RECAP_EMAIL_WAITS`): the queue's own retries follow each other within a
-second, which does not outlast an outage.
+(any error is caught + logged here). When somebody's email did not go out, the
+endpoint queues the same recap again itself, later and only a few times
+(`RECAP_EMAIL_WAITS`): the queue's own retries follow each other within a second,
+which does not outlast an outage. A later try leaves out the people who got it.
 """
 
 from __future__ import annotations
@@ -41,10 +41,10 @@ from django.views.decorators.http import require_http_methods
 
 logger = logging.getLogger(__name__)
 
-# How long to wait, in seconds, before each new try of a recap email that the
-# mail provider did not take: 10 minutes, 1, 4 and 12 hours. All within the day
-# (`utils.mailer.SAME_MESSAGE_FOR`) in which a second try cannot become a second
-# copy.
+# How long to wait, in seconds, before each new try of a recap email that did not
+# go out: 10 minutes, 1, 4 and 12 hours. All within the day
+# (`utils.mailer.SAME_MESSAGE_FOR`) in which an email without an answer may be
+# tried again.
 RECAP_EMAIL_WAITS = (600, 3600, 4 * 3600, 12 * 3600)
 
 
@@ -96,8 +96,9 @@ def _try_recap_email_later(recap_id: int, recap_kind: str, html_only: bool, trie
         return
     # Staff get this one by email (utils.error_monitor).
     logger.error(
-        "Nobody got the email that a recap is ready, and Spark will not try it "
-        "again. Send the brand the link by hand: %s recap=%s, tries=%s",
+        "The email that a recap is ready did not go out to everybody, and Spark "
+        "will not try it again. Look in Resend who got it, and send the others "
+        "the link by hand: %s recap=%s, tries=%s",
         recap_kind,
         recap_id,
         tries + 1,
@@ -122,8 +123,8 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
     Runs `_notify_recap_approved_to_rmm_or_clients` for the recap — the same
     client/RMM email + PDF work the inline approval path runs. Returns 403
     without the correct shared secret; otherwise always 200 after attempting
-    the notify (so Cloud Tasks doesn't retry and double-send). When nobody got
-    the email, the same recap is queued again for later.
+    the notify (so Cloud Tasks doesn't retry and double-send). When an email
+    did not go out, the same recap is queued again for later.
     """
     if not _secret_ok(request):
         return HttpResponseForbidden("Forbidden")
@@ -210,7 +211,8 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
     try:
         # Put away since it was queued: no email, so no PDF either.
         if not html_only and not put_away(recap):
-            await _ensure_recap_pdf_for_notify(recap)
+            # A photo may have been taken off since the first try.
+            await _ensure_recap_pdf_for_notify(recap, **({"force": True} if tries else {}))
         outcome = await _notify_recap_approved_to_rmm_or_clients(recap, html_only=html_only)
     except Exception:  # noqa: BLE001 — best-effort; never trigger a Cloud Tasks retry
         logger.exception(

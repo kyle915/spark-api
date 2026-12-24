@@ -271,7 +271,7 @@ class TestDeletedRequestRecaps(ClientAccessCase):
             heard.hooks.append((notice["event_type"], notice["data"]["recapUuid"]))
 
         with patch.object(
-            RecapApprovedNotificationMailer, "send",
+            RecapApprovedNotificationMailer, "send_now",
             lambda mailer: heard.mails.append((mailer.recap.name, *mailer.to_emails)),
         ), patch("recaps.mutation_parts.notify._ensure_recap_pdf_for_notify", pdf), patch(
             "recaps.mutations._ensure_recap_pdf_for_notify", pdf

@@ -977,7 +977,7 @@ class TestPlanResults(EventsGraphQLTestCase):
         plan = await sync_to_async(self._plan)()
         event = await sync_to_async(self._event)(request=plan.request)
         recap = await sync_to_async(self._event_recap)(event, approved=False)
-        with patch("recaps.mutations.RecapApprovedNotificationMailer.send"):
+        with patch("recaps.mutations.RecapApprovedNotificationMailer.send_now"):
             result = await self._execute_mutation(
                 APPROVE, {"input": {"id": str(recap.id), "approved": True}}, user=self.admin
             )

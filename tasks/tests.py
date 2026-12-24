@@ -116,7 +116,7 @@ def test_a_refused_recap_email_is_tried_again_later_and_then_given_to_staff():
     assert "by hand" in log.error.call_args.args[0]
 
 
-def test_every_try_falls_in_the_day_in_which_it_cannot_arrive_twice():
+def test_every_try_falls_in_the_day_in_which_a_lost_answer_may_be_tried_again():
     assert sum(RECAP_EMAIL_WAITS) < SAME_MESSAGE_FOR.total_seconds()
 
 

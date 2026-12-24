@@ -4,13 +4,13 @@ import io
 import threading
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 from asgiref.sync import async_to_sync
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import override_settings
 from django.utils import timezone
 
 from jobs.tests.base import JobsGraphQLTestCase
@@ -20,10 +20,14 @@ from recaps.management.commands.resend_recap_approved_since import (
     parse_since,
 )
 from recaps.mutation_parts.notify import (
+    RECAP_READY,
     _kick_recap_approved_notify,
     _notify_recap_approved_to_rmm_or_clients,
     _thread_recap_approved_notify,
 )
+from utils.abuse.models import AuditLogEntry
+from utils.mailer import SAME_MESSAGE_FOR
+from utils.tests.mail_service import mail_service
 
 
 @pytest.mark.django_db(transaction=True)
@@ -411,7 +415,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 new_callable=AsyncMock,
             ) as ensure_pdf,
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send"
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now"
             ) as mock_send,
         ):
             _thread_recap_approved_notify(recap.id, "legacy")
@@ -430,7 +434,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 new_callable=AsyncMock,
             ),
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send"
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now"
             ) as mock_send,
         ):
             _thread_recap_approved_notify(recap.id, "legacy")
@@ -453,7 +457,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                         new_callable=AsyncMock,
                     ),
                     patch(
-                        "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send"
+                        "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now"
                     ),
                 ):
                     _thread_recap_approved_notify(recap.id, "legacy")
@@ -482,7 +486,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 new_callable=AsyncMock,
             ),
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send"
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now"
             ) as mock_send,
         ):
             async_to_sync(_kick_recap_approved_notify)(recap, "custom")
@@ -497,7 +501,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 return_value=(recipients, None),
             ),
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now",
                 side_effect=send,
             ) as mock_send,
         ):
@@ -527,10 +531,11 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         assert mock_send.call_count == 2
         assert recap.client_notified_at is not None
 
-    def test_one_send_succeeding_stamps_so_nobody_is_mailed_twice(self):
+    def test_a_person_who_was_missed_is_the_only_one_emailed_the_next_time(self):
         recap = self._make_recap(
             approved=True, updated_at=timezone.now(), name="Partial"
         )
+        people = [("a@client.com", "A"), ("b@client.com", "B")]
         outcomes = iter([RuntimeError("bounced"), True])
 
         def flaky():
@@ -539,12 +544,10 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 raise outcome
             return outcome
 
-        mock_send = self._notify(
-            recap,
-            recipients=[("a@client.com", "A"), ("b@client.com", "B")],
-            send=flaky,
-        )
-        assert mock_send.call_count == 2
+        assert self._notify(recap, recipients=people, send=flaky).call_count == 2
+        assert recap.client_notified_at is None
+
+        assert self._notify(recap, recipients=people, send=None).call_count == 1
         assert recap.client_notified_at is not None
 
     def test_no_recipients_is_still_stamped_without_sending(self):
@@ -556,16 +559,13 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         assert recap.client_notified_at is not None
 
     # --- an email the provider does not take --------------------------------
-    #
-    # Outside a queue, ``send`` does not raise when the provider refuses the
-    # message: it answers False.
 
     @pytest.mark.parametrize(
         "answers, stamped, outcome",
         [
             ([False, False], False, False),
             ([False, None], False, False),
-            ([False, True], True, True),
+            ([False, True], False, False),
             ([True, None], True, True),
             # Everyone muted this email or is suppressed: nothing to try again.
             ([None, None], True, None),
@@ -578,10 +578,10 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         with (
             patch(
                 "recaps.mutation_parts.notify._collect_recap_approved_recipients",
-                return_value=([("a@client.com", "A"), ("b@client.com", "B")], None),
+                return_value=(self.PEOPLE, None),
             ),
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now",
                 side_effect=answers,
             ),
             patch("recaps.mutation_parts.notify.logger") as log,
@@ -596,40 +596,119 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         assert log.error.called is (False in answers)
         assert "client.com" not in str(log.error.call_args_list)
 
-    @override_settings(MAIL_DRIVER="resend")
-    def test_a_later_try_is_the_same_email_and_another_copy_is_not(self):
-        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Same")
-        people = [("a@client.com", "A"), ("b@client.com", "B")]
-        keys: list[str] = []
+    PEOPLE = [("a@client.com", "A"), ("b@client.com", "B")]
 
-        def provider(answer):
-            def send(params, options):
-                keys.append(options["idempotency_key"])
-                return answer
-
-            return patch("utils.mailer.resend.Emails.send", side_effect=send)
-
-        def notify(**asked):
-            with patch(
+    def _hand_over(self, recap, **asked):
+        """One run, through the real mail code. The link in the email is signed
+        with the time, so no two runs write the same words."""
+        recap = type(recap).objects.get(pk=recap.pk)
+        with (
+            patch(
                 "recaps.mutation_parts.notify._collect_recap_approved_recipients",
-                return_value=(people, None),
+                return_value=(self.PEOPLE, None),
+            ),
+            patch(
+                "recaps.recap_tokens.make_recap_token",
+                return_value=uuid4().hex,
+            ),
+        ):
+            return async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
+                recap, html_only=True, **asked
+            )
+
+    def test_a_refused_email_is_a_new_one_the_next_time(self):
+        """The mail service may keep its no under the old key: then a second try
+        under that key would never arrive."""
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="No")
+        with mail_service() as mail:
+            mail.refuses = True
+            assert self._hand_over(recap) is False
+            refused = set(mail.asked)
+            mail.refuses = False
+            assert self._hand_over(recap) is True
+            assert not refused & set(mail.asked[2:])
+            assert sorted(mail.to()) == ["a@client.com", "b@client.com"]
+            # It is stamped now, and a third run sends nothing.
+            assert self._hand_over(recap) is None
+            assert len(mail.inbox) == 2
+
+    @pytest.mark.parametrize("takes_it", [True, False])
+    def test_an_email_without_an_answer_arrives_once(self, takes_it):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Lost")
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, takes_it
+            assert self._hand_over(recap) is False
+            mail.down = False
+            assert self._hand_over(recap) is True
+            assert sorted(mail.to()) == ["a@client.com", "b@client.com"]
+
+    def test_a_refusal_after_a_lost_answer_still_cannot_send_a_second_copy(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Both")
+        with mail_service() as mail:
+            mail.down = mail.takes_it = True
+            assert self._hand_over(recap) is False
+            mail.down, mail.refuses = False, True
+            assert self._hand_over(recap) is False
+            mail.refuses = False
+            assert self._hand_over(recap) is True
+            assert sorted(mail.to()) == ["a@client.com", "b@client.com"]
+
+    def test_a_run_that_is_cut_off_leaves_nobody_out_and_mails_nobody_twice(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Cut")
+        for sent_first in (False, True):
+            type(recap).objects.filter(pk=recap.pk).update(client_notified_at=None)
+            AuditLogEntry.objects.filter(kind=RECAP_READY).delete()
+            with mail_service() as mail:
+                real = mail.send
+
+                def cut_off(params, options, sent_first=sent_first, real=real):
+                    if sent_first:
+                        real(params, options)
+                    raise SystemExit
+
+                with (
+                    patch("utils.mailer.resend.Emails.send", side_effect=cut_off),
+                    pytest.raises(SystemExit),
+                ):
+                    self._hand_over(recap)
+                assert self._hand_over(recap) is True
+                assert sorted(mail.to()) == ["a@client.com", "b@client.com"]
+
+    def test_staff_can_send_another_copy_and_a_lost_answer_does_not_add_a_third(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Copy")
+
+        def cleared():
+            type(recap).objects.filter(pk=recap.pk).update(client_notified_at=None)
+
+        with mail_service() as mail:
+            assert self._hand_over(recap) is True
+            cleared()
+            # Not asked for: they have it already.
+            assert self._hand_over(recap) is True
+            assert len(mail.inbox) == 2
+
+            cleared()
+            mail.down = mail.takes_it = True
+            assert self._hand_over(recap, again=True) is False
+            mail.down = False
+            assert self._hand_over(recap) is True
+            assert len(mail.inbox) == 4
+
+    def test_an_email_nobody_knows_about_is_left_to_staff_after_a_day(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Day")
+        with mail_service() as mail:
+            mail.down = mail.takes_it = True
+            assert self._hand_over(recap) is False
+            mail.down = False
+            later = timezone.now() + SAME_MESSAGE_FOR + timedelta(minutes=5)
+            with (
+                patch("utils.send_once.timezone.now", return_value=later),
+                patch("utils.send_once.logger") as log,
             ):
-                return async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
-                    recap, html_only=True, **asked
-                )
-
-        with provider({}):
-            assert notify() is False
-        with provider({"id": "sent-1"}):
-            assert notify() is True
-        first, later = keys[:2], keys[2:]
-        assert first == later and len(set(first)) == 2
-
-        type(recap).objects.filter(pk=recap.pk).update(client_notified_at=None)
-        recap.refresh_from_db()
-        with provider({"id": "sent-2"}):
-            assert notify(again=True) is True
-        assert not set(keys[4:]) & set(first)
+                assert self._hand_over(recap) is True
+            assert len(mail.inbox) == 2
+            assert log.error.call_count == 2
+            assert "client.com" not in str(log.error.call_args_list)
 
     def test_the_command_does_not_count_a_refused_recap_as_sent(self):
         recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Refused")
@@ -637,13 +716,11 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         with (
             patch(
                 "recaps.mutation_parts.notify._collect_recap_approved_recipients",
-                return_value=([("a@client.com", "A")], None),
+                return_value=(self.PEOPLE, None),
             ),
-            patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
-                return_value=False,
-            ),
+            mail_service() as mail,
         ):
+            mail.refuses = True
             call_command(
                 "resend_recap_approved_since",
                 since=(timezone.now() - timedelta(days=2)).date().isoformat(),
@@ -654,3 +731,28 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         recap.refresh_from_db()
         assert " sent=0 failed=1 " in out.getvalue()
         assert recap.client_notified_at is None
+
+    def test_a_forced_copy_asks_which_recap_when_two_have_the_number(self):
+        custom = self._make_recap(approved=True, updated_at=timezone.now(), name="Custom")
+        other = {recap_models.Recap: recap_models.CustomRecap}.get(
+            type(custom), recap_models.Recap
+        )
+        twin = other(name="Twin", approved=True, event=custom.event)
+        twin.pk = custom.pk
+        with (
+            patch(
+                "recaps.management.commands.resend_recap_approved_since.approved_recaps_since",
+                return_value=[("legacy", custom), ("custom", twin)],
+            ),
+            patch(
+                "recaps.mutation_parts.notify._thread_recap_approved_notify"
+            ) as send,
+            pytest.raises(CommandError, match="--kind"),
+        ):
+            call_command(
+                "resend_recap_approved_since",
+                since="2026-12-01",
+                recap_id=custom.pk,
+                force=True,
+            )
+        send.assert_not_called()

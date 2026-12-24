@@ -236,6 +236,12 @@ class Command(BaseCommand):
             )
         )
 
+        if force and len({recap_kind for recap_kind, _recap in rows}) > 1:
+            raise CommandError(
+                "--force: a legacy and a custom recap both have this number. "
+                "Add --kind, or the wrong brand could get another copy"
+            )
+
         gb_rows = []
         already_rows = []
         send_rows = []
@@ -309,8 +315,8 @@ class Command(BaseCommand):
             elif not mark_girl_beer:
                 for recap_kind, recap, _n in send_batch:
                     try:
-                        # Another copy on purpose is a new email. Otherwise it
-                        # is the same one, which cannot arrive twice in a day.
+                        # Only a person who asks for another copy gets one to
+                        # somebody who already has it.
                         asked = {"again": True} if force else {}
                         outcome = _thread_recap_approved_notify(
                             recap.id, recap_kind, html_only=html_only, **asked

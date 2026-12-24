@@ -128,7 +128,7 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
             }
         }
 
-        with patch("recaps.mutations.RecapApprovedNotificationMailer.send") as mock_send:
+        with patch("recaps.mutations.RecapApprovedNotificationMailer.send_now") as mock_send:
             result = await self._execute_mutation_authenticated(
                 mutation,
                 variables,
@@ -188,7 +188,7 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
             }
         }
 
-        with patch("recaps.mutations.RecapApprovedNotificationMailer.send") as mock_send:
+        with patch("recaps.mutations.RecapApprovedNotificationMailer.send_now") as mock_send:
             result = await self._execute_mutation_authenticated(
                 mutation,
                 variables,
@@ -252,7 +252,7 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
             }
         }
 
-        with patch("recaps.mutations.RecapApprovedNotificationMailer.send") as mock_send:
+        with patch("recaps.mutations.RecapApprovedNotificationMailer.send_now") as mock_send:
             result = await self._execute_mutation_authenticated(
                 mutation,
                 variables,
