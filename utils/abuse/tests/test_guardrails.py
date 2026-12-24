@@ -10,6 +10,7 @@ distinct-BA log, export/bulk caps + audit rows, login throttles, batching.
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -109,6 +110,22 @@ class TestLimiter:
         assert allowed.count(True) == 10
         assert allowed.count(False) == 6
         assert RateLimitCounter.objects.get(key="t:shared").count == 16
+
+    def test_a_block_that_ends_during_a_test_does_not_restart_the_count(self):
+        """The shared test setup holds the counters' clock (see conftest.py)."""
+        from django.core.cache import cache
+
+        from utils.abuse.middleware import _hit_many_cache
+
+        cache.clear()
+        real = time.time
+        with mock.patch("time.time", lambda: real() + 86_400):
+            tomorrow = [limiter.hit("t:held", 1, 60).count, _hit_many_cache([("t:held", 1, 60)])]
+        assert tomorrow == [1, None]
+        assert limiter.hit("t:held", 1, 60).count == 2
+        assert _hit_many_cache([("t:held", 1, 60)]).allowed is False
+        # A test can still choose the time itself.
+        assert limiter.hit("t:held", 1, 60, now=real() + 86_400).count == 1
 
     def test_fails_open_on_db_error(self):
         with mock.patch.object(connection, "cursor", side_effect=DatabaseError("down")):
