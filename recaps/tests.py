@@ -615,6 +615,12 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
         assert "admin.igniteproductions.co" not in recap_link
         assert "/recap/view-custom/" not in recap_link
         assert recap_link != "https://spark.igniteproductions.co/"
+        assert "recap_great_link" not in envelope.context
+        assert "signoff=great" not in rendered_html
+        assert (
+            f'href="{recap_link}?signoff=feedback#public-recap-signoff"'
+            in rendered_html
+        )
         assert envelope.context["extensions_text"] != "None"
 
     @pytest.mark.asyncio
@@ -677,6 +683,12 @@ class TestApproveRecapNotifications(JobsGraphQLTestCase):
         assert verify_recap_token(token) == ("custom", int(custom_recap.id))
         assert "admin.igniteproductions.co" not in recap_link
         assert "Activation Summary" in rendered_html
+        assert "recap_great_link" not in envelope.context
+        assert "signoff=great" not in rendered_html
+        assert (
+            f'href="{recap_link}?signoff=feedback#public-recap-signoff"'
+            in rendered_html
+        )
 
     @pytest.mark.asyncio
     @override_settings(ADMIN_FRONTEND_URL="http://admin.app")

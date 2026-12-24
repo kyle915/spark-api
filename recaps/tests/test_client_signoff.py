@@ -1,15 +1,22 @@
 """Client recap sign-off (This is great / Client feedback / legacy Need more photos)."""
 
+import pytest
+from django.template.loader import render_to_string
 from django.test import RequestFactory, override_settings
 
+from events.models import Event
 from recaps.client_signoff import (
     HAS_FEEDBACK,
     LOOKS_GOOD,
     NEED_MORE_PHOTOS,
     apply_signoff,
 )
+from recaps.envelopes import RecapShareLinkMailer
+from recaps.models import CustomRecap
 from recaps.recap_tokens import make_recap_token
 from recaps import share_views
+from tenants.models import Tenant
+from utils.mailer import html_to_text
 
 
 class _Recap:
@@ -451,58 +458,91 @@ def test_public_signoff_view_accepts_has_feedback_and_rejects_empty_comment(
     assert notified == [("custom", HAS_FEEDBACK, "Missing shelf photo")]
 
 
-def test_recap_approved_and_share_emails_include_great_and_feedback_buttons():
-    from types import SimpleNamespace
-    from django.template.loader import render_to_string
-    from recaps.envelopes import RecapShareLinkMailer
+SHARE_URL = "https://client.igniteproductions.co/r/tok123"
+FEEDBACK_URL = f"{SHARE_URL}?signoff=feedback#public-recap-signoff"
+APPROVED_EMAILS = (
+    "emails/custom_recap_approved_notification.html",
+    "emails/recap_approved_notification.html",
+)
 
-    for tpl in (
-        "emails/custom_recap_approved_notification.html",
-        "emails/recap_approved_notification.html",
+
+def _approved_email(tpl: str, **links) -> str:
+    return render_to_string(
+        tpl,
+        {
+            "recipient_first_name": "Sam",
+            "brand_name": "Sample Brand",
+            "campaign_name": "Retail Sampling",
+            "location_name": "Sample Store 12",
+            "date_text": "12/05/2026",
+            "photos_count": 6,
+            "client_specific_metrics": "engagements: 80",
+            "recap_link": SHARE_URL,
+            **links,
+        },
+    )
+
+
+def _share_email() -> str:
+    recap = CustomRecap(
+        name="Sample Store 12", event=Event(tenant=Tenant(name="Sample Brand"))
+    )
+    return (
+        RecapShareLinkMailer(
+            recap=recap,
+            recipients=["buyer@brand.example"],
+            share_url=SHARE_URL,
+            sender_name="Sam",
+        )
+        .envelope()
+        .html
+    )
+
+
+def _assert_offers_feedback_without_asking(html: str) -> None:
+    """The recap is there to read. Nothing asks the reader to approve it."""
+    text = " ".join(html_to_text(html).split())
+    assert f'href="{SHARE_URL}"' in html
+    assert "View recap" in text or "View the recap" in text
+    assert f'<a href="{FEEDBACK_URL}"' in html
+    assert (
+        f"Something look off? Leave feedback ({FEEDBACK_URL}) on the recap "
+        "and it goes straight to our team."
+    ) in text
+
+    # The feedback address itself holds "signoff", so read the words without it.
+    words = text.replace(FEEDBACK_URL, "").lower()
+    for ask in (
+        "this is great",
+        "sign-off",
+        "sign off",
+        "signoff",
+        "how does this recap look",
+        "in one tap",
+        "needs your approval",
     ):
-        html = render_to_string(
-            tpl,
-            {
-                "recipient_first_name": "Kyle",
-                "brand_name": "Liquid Death",
-                "campaign_name": "Retail Sampling",
-                "location_name": "Tom Thumb 1780",
-                "date_text": "12/05/2026",
-                "photos_count": 6,
-                "recap_link": "https://client.igniteproductions.co/r/tok123",
-                "recap_great_link": "https://client.igniteproductions.co/r/tok123?signoff=great#public-recap-signoff",
-                "recap_feedback_link": "https://client.igniteproductions.co/r/tok123?signoff=feedback#public-recap-signoff",
-            },
-        )
-        assert "This is great" in html
-        assert "Leave feedback" in html
-        assert (
-            "https://client.igniteproductions.co/r/tok123?signoff=great#public-recap-signoff"
-            in html
-        )
-        assert (
-            "https://client.igniteproductions.co/r/tok123?signoff=feedback#public-recap-signoff"
-            in html
-        )
+        assert ask not in words
+    assert "signoff=great" not in html
 
-    fake_recap = SimpleNamespace(
-        name="Tom Thumb 1780",
-        event=SimpleNamespace(tenant=SimpleNamespace(name="Liquid Death")),
-    )
-    mailer = RecapShareLinkMailer(
-        recap=fake_recap,
-        recipients=["buyer@brand.com"],
-        share_url="https://client.igniteproductions.co/r/tok123",
-        sender_name="Kyle",
-    )
-    env = mailer.envelope()
-    assert "This is great" in env.html
-    assert "Leave feedback" in env.html
-    assert (
-        "https://client.igniteproductions.co/r/tok123?signoff=great#public-recap-signoff"
-        in env.html
-    )
-    assert (
-        "https://client.igniteproductions.co/r/tok123?signoff=feedback#public-recap-signoff"
-        in env.html
-    )
+
+@pytest.mark.parametrize("tpl", APPROVED_EMAILS)
+@pytest.mark.parametrize("links", [{"recap_feedback_link": FEEDBACK_URL}, {}])
+def test_recap_ready_email_does_not_ask_for_sign_off(tpl, links):
+    html = _approved_email(tpl, **links)
+    _assert_offers_feedback_without_asking(html)
+    # The rest of the email is still there.
+    for kept in (
+        "Activation Summary",
+        "Deliverables Included",
+        "reviewed and approved by Ignite",
+        "engagements: 80",
+        "Thanks for letting us bring this one to life.",
+    ):
+        assert kept in html
+
+
+def test_share_recap_email_does_not_ask_for_sign_off():
+    html = _share_email()
+    _assert_offers_feedback_without_asking(html)
+    assert "Sam shared an activation recap with you." in html
+    assert f"Or paste this link: {SHARE_URL}" in html

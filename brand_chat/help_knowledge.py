@@ -247,18 +247,20 @@ BUILTIN_HELP_DOCS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "builtin:recaps",
-        "title": "Reviewing, Filtering & Sharing Recaps",
+        "title": "Reading, Filtering & Sharing Recaps",
         "category": "recaps",
         "audience": "all",
         "route_path": "/recaps/list",
         "route_label": "Open Recaps",
-        "tags": ["recap", "recaps", "approve", "approved", "quick peek", "photos", "share", "email", "pdf"],
+        "tags": ["recap", "recaps", "quick peek", "photos", "share", "email", "pdf", "feedback", "comment"],
         "body": (
-            "Open Recaps (/recaps/list) to scan, review, and approve field activation recaps. Filter by "
-            "status (Needs review, Approved, Shared, Archived), activation type (Retail, Event, Seeding), "
-            "date window, or search by store or R-ID. Click any row to open the Quick-Peek drawer "
-            "(keyboard j/k to step, a to approve) or click through to the full recap to inspect photos, "
-            "metrics, shopper quotes, and share via email or PDF."
+            "Open Recaps (/recaps/list) to read field activation recaps. Filter by activation type "
+            "(Retail, Event, Seeding) or date window, or search by store or R-ID. Click any row to open "
+            "the Quick-Peek drawer (keyboard j/k to step), or click through to the full recap to see "
+            "photos, metrics, and shopper quotes and to share it by email or PDF. If something looks off, "
+            "leave feedback on the recap and it goes to the Ignite team. When Ignite runs your program, "
+            "our team checks each recap before you see it, so there is nothing for you to approve. "
+            "If you run your own workspace, you approve your visits in Team Onboarding."
         ),
     },
     {
@@ -319,6 +321,21 @@ BUILTIN_HELP_DOCS: tuple[dict[str, Any], ...] = (
             "In Master Tracker (/requests/list), open a request and click INVITE BA to send a shift "
             "invitation notification to a Brand Ambassador's mobile Shifts tab. Use the ROSTER panel on "
             "the request page to view Accepted vs Pending statuses or update shift assignments."
+        ),
+    },
+    {
+        "id": "builtin:admin-recap-approvals",
+        "title": "Reviewing & Approving Recaps (Admin UI)",
+        "category": "recaps",
+        "audience": "admin",
+        "route_path": "/recaps/list",
+        "route_label": "Open Recaps",
+        "tags": ["recap", "recaps", "approve", "approved", "approval", "needs review", "archive"],
+        "body": (
+            "Open Recaps (/recaps/list) and filter by status (Needs review, Approved, Shared, Archived) to "
+            "find the recaps waiting for review. Click any row to open the Quick-Peek drawer (keyboard j/k "
+            "to step, a to approve), or click through to the full recap to check photos and metrics, edit "
+            "fields, and approve it there."
         ),
     },
     {
