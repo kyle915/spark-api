@@ -21,6 +21,7 @@ Mirrors the fixture style of test_tenant_ba_leaderboard.py and
 test_my_pending_offers.py.
 """
 
+import base64
 from datetime import datetime, timedelta, timezone as _tz
 
 import pytest
@@ -48,6 +49,27 @@ query Suggest($eventId: ID!, $limit: Int) {
   }
 }
 """
+
+
+EVENT_STAFFING_QUERY = """
+query Staffing($eventId: ID!) {
+  eventStaffing(eventId: $eventId, limit: 25) {
+    assigned
+    confirmed
+    suggestions { id name alreadyAssigned }
+  }
+}
+"""
+
+SMART_MATCHES_QUERY = """
+query Smart($eventId: ID) {
+  smartBaMatches(eventId: $eventId, limit: 20) { baUuid name }
+}
+"""
+
+
+def _global_id(kind: str, pk) -> str:
+    return base64.b64encode(f"{kind}:{pk}".encode()).decode()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -368,3 +390,60 @@ class TestStaffingSuggestions(AmbassadorsGraphQLTestCase):
         )
         assert result.errors is None, f"errored: {result.errors}"
         assert result.data["staffingSuggestions"] == []
+
+    # -- the event, however it is named ---------------------------------------
+
+    async def _ask(self, event_id, user=None):
+        """What the three lookups behind the staffing panel and the Assign
+        window answer for one event id."""
+        found = {}
+        for name, query in (
+            ("eventStaffing", EVENT_STAFFING_QUERY),
+            ("staffingSuggestions", SUGGESTIONS_QUERY),
+            ("smartBaMatches", SMART_MATCHES_QUERY),
+        ):
+            result = await self._execute_query_authenticated(
+                query, {"eventId": event_id}, user=user or self.spark_admin
+            )
+            assert result.errors is None, (name, result.errors)
+            found[name] = result.data[name]
+        return found
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("named_by", ["global id", "row id", "uuid"])
+    async def test_an_event_is_found_by_every_id_the_site_uses(self, named_by):
+        booked = await sync_to_async(self._shift)(self.low, self.event)
+        await amb_models.AmbassadorEvent.objects.filter(pk=booked.pk).aupdate(is_approved=True)
+        event_id = {
+            "global id": _global_id("Event", self.event.pk),
+            "row id": str(self.event.pk),
+            "uuid": str(self.event.uuid),
+        }[named_by]
+
+        found = await self._ask(event_id)
+
+        panel = found["eventStaffing"]
+        assert (panel["assigned"], panel["confirmed"]) == (1, 1)
+        for name, people in (
+            ("eventStaffing", panel["suggestions"]),
+            ("staffingSuggestions", found["staffingSuggestions"]),
+            ("smartBaMatches", found["smartBaMatches"]),
+        ):
+            assert [person["name"] for person in people] == ["High Fit"], name
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event_id",
+        ["", "not an id", "\u00b2", "9" * 40, "bm9jb2xvbg==", _global_id("Event", "x"), _global_id("Event", 0)],
+    )
+    async def test_an_id_that_names_no_event_finds_nothing(self, event_id):
+        found = await self._ask(event_id)
+
+        assert found == {"eventStaffing": None, "staffingSuggestions": [], "smartBaMatches": []}
+
+    @pytest.mark.asyncio
+    async def test_a_client_learns_nothing_with_the_global_id_either(self):
+        for user in (self.client_user, self.other_client):
+            found = await self._ask(_global_id("Event", self.event.pk), user=user)
+
+            assert found == {"eventStaffing": None, "staffingSuggestions": [], "smartBaMatches": []}

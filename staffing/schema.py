@@ -415,8 +415,8 @@ def _resolve_event(identifier: str, scope_tenant_id: int | None) -> Event | None
         return qs.filter(uuid=clean).first()
     except (ValueError, AttributeError, TypeError):
         try:
-            return qs.filter(id=int(clean)).first()
-        except (ValueError, TypeError):
+            return qs.filter(id=resolve_id_to_int(clean)).first()
+        except (GraphQLError, ValueError, TypeError):
             return None
 
 

@@ -10468,7 +10468,7 @@ type Query {
   myEarningsBreakdown(withinDays: Int! = 30): MyEarningsBreakdown!
   myRatingSummary: MyRatingSummary!
   ambassadorEvents(first: Int = null, after: String = null, last: Int = null, before: String = null, q: String = null, filters: AmbassadorEventsFiltersInput = null): AmbassadorEventTypeCountableConnection!
-  ambassadorsBookedOnDate(onDate: String!, tenantId: ID = null): [ID!]!
+  ambassadorsBookedOnDate(onDate: String!, tenantId: ID = null, exceptEventId: ID = null): [ID!]!
   sentInvitations(first: Int = null, after: String = null, last: Int = null, before: String = null, filters: AmbassadorInvitationFiltersInput = null): AmbassadorInvitationTypeCountableConnection!
   availableAmbassadors(first: Int = null, after: String = null, last: Int = null, before: String = null, filters: AmbassadorFiltersInput = null): AmbassadorCountableConnection!
   pendingAmbassadors(first: Int = 50, after: String = null): AmbassadorCountableConnection!

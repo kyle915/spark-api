@@ -1835,6 +1835,7 @@ class AmbassadorEventQueries:
         info: strawberry.Info,
         on_date: str,
         tenant_id: strawberry.ID | None = None,
+        except_event_id: strawberry.ID | None = None,
     ) -> List[strawberry.ID]:
         """Return Ambassador relay-encoded IDs already booked on the
         given date (any AmbassadorEvent.event.date == on_date).
@@ -1851,6 +1852,9 @@ class AmbassadorEventQueries:
         (invited-but-not-yet-responded) shifts so the chip catches
         the "this BA has 3 pending invites for the same day" case
         too, not just confirmed double-bookings.
+
+        `except_event_id` leaves out the shift that is being staffed:
+        an offer for that one is not another shift.
         """
         from datetime import datetime
         from ambassadors import models as a_models
@@ -1874,6 +1878,12 @@ class AmbassadorEventQueries:
                 resolved_tenant_id = resolve_id_to_int(tenant_id)
             except (TypeError, ValueError, GraphQLError):
                 raise GraphQLError("Invalid tenant id.")
+        left_out: int | None = None
+        if except_event_id not in (None, ""):
+            try:
+                left_out = resolve_id_to_int(except_event_id)
+            except (TypeError, ValueError, GraphQLError):
+                raise GraphQLError("Invalid event id.")
 
         # Tenant gate: an admin may probe any/all tenants' bookings (the chip
         # powers the cross-tenant InviteBAModal); a client/non-admin is
@@ -1898,7 +1908,13 @@ class AmbassadorEventQueries:
             # "cannot be both deferred and traversed using select_related".)
             # event__date / event__tenant_id are WHERE-clause joins, no
             # select_related required.
-            qs = a_models.AmbassadorEvent.objects.filter(event__date=target_date)
+            # event__date is a date WITH a time: the create and edit forms store
+            # midnight at the venue (06:00 UTC for Central), so a bare
+            # event__date=<day> only ever matched midnight UTC. The day sent in
+            # is read from that same column.
+            qs = a_models.AmbassadorEvent.objects.filter(
+                event__date__date=target_date
+            )
             if not is_admin:
                 # Non-admin: hard-constrain to the caller's own tenant(s).
                 allowed_tenant_ids = set(
@@ -1909,6 +1925,8 @@ class AmbassadorEventQueries:
                 qs = qs.filter(event__tenant_id__in=allowed_tenant_ids)
             if resolved_tenant_id is not None:
                 qs = qs.filter(event__tenant_id=resolved_tenant_id)
+            if left_out is not None:
+                qs = qs.exclude(event_id=left_out)
             seen: set[str] = set()
             out: list[strawberry.ID] = []
             # The front-end's row.id comparison matches the int pk (as a
