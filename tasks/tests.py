@@ -11,7 +11,12 @@ from asgiref.sync import async_to_sync
 from django.test import RequestFactory, override_settings
 
 from recaps import models
-from tasks.views import checkin_recap_finalize_view, recap_approved_notify_view
+from tasks.views import (
+    RECAP_EMAIL_WAITS,
+    checkin_recap_finalize_view,
+    recap_approved_notify_view,
+)
+from utils.mailer import SAME_MESSAGE_FOR
 
 SECRET = "tasks-test-secret"
 
@@ -61,6 +66,103 @@ def test_garbage_retry_header_is_treated_as_first_attempt():
     _, ensure_pdf, _ = _call("abc")
 
     ensure_pdf.assert_awaited_once()
+
+
+# --- an email the mail provider did not take ---------------------------------
+
+
+def _email_task(body: dict, notify, *, approved: bool = True, portal: bool = False):
+    """One call of the task. Returns the answer, the emails tried and what was
+    queued for later, as (body, seconds)."""
+    request = RequestFactory().post(
+        "/api/tasks/recap-approved-notify",
+        data=json.dumps({"recap_id": 1443, "recap_kind": "custom", "html_only": True, **body}),
+        content_type="application/json",
+        HTTP_X_TASKS_SECRET=SECRET,
+    )
+    manager = MagicMock()
+    manager.select_related.return_value.get.return_value = SimpleNamespace(
+        id=1443, approved=approved
+    )
+    with override_settings(CLOUD_TASKS_SECRET=SECRET), patch.object(
+        models.CustomRecap, "objects", manager
+    ), patch("recaps.mutations._notify_recap_approved_to_rmm_or_clients", notify), patch(
+        "recaps.mutation_parts.notify.is_torch_portal_recap", return_value=portal
+    ), patch("utils.cloud_tasks.enqueue", return_value=True) as queue:
+        response = async_to_sync(recap_approved_notify_view)(request)
+    assert response.status_code == 200
+    queued = [
+        (call.args[0], call.args[1], call.kwargs["schedule_delay_seconds"])
+        for call in queue.call_args_list
+    ]
+    return notify.await_count, queued
+
+
+def test_a_refused_recap_email_is_tried_again_later_and_then_given_to_staff():
+    body: dict = {}
+    waits = []
+    for _try in RECAP_EMAIL_WAITS:
+        tried, queued = _email_task(body, AsyncMock(return_value=False))
+        assert tried == 1
+        ((path, body, wait),) = queued
+        assert path == "/api/tasks/recap-approved-notify"
+        assert (body["recap_id"], body["recap_kind"], body["html_only"]) == (1443, "custom", True)
+        waits.append(wait)
+    assert tuple(waits) == RECAP_EMAIL_WAITS
+
+    with patch("tasks.views.logger") as log:
+        tried, queued = _email_task(body, AsyncMock(return_value=False))
+    assert (tried, queued) == (1, [])
+    assert "by hand" in log.error.call_args.args[0]
+
+
+def test_every_try_falls_in_the_day_in_which_it_cannot_arrive_twice():
+    assert sum(RECAP_EMAIL_WAITS) < SAME_MESSAGE_FOR.total_seconds()
+
+
+@pytest.mark.parametrize("outcome", [True, None])
+def test_a_recap_email_that_was_sent_or_had_nobody_is_not_queued_again(outcome):
+    assert _email_task({}, AsyncMock(return_value=outcome)) == (1, [])
+
+
+def test_an_error_on_the_way_is_tried_again_too():
+    tried, queued = _email_task({}, AsyncMock(side_effect=RuntimeError("database is down")))
+    assert tried == 1
+    assert [body["tries"] for _path, body, _wait in queued] == [1]
+
+
+@pytest.mark.parametrize(
+    "body, approved, portal, tried",
+    [
+        # Taken back while the email waited: nobody is sent a recap that is not approved.
+        ({"tries": 1}, False, False, 0),
+        ({"tries": 1}, True, False, 1),
+        # A portal recap goes to its people when it is filed, before anybody approves it.
+        ({"tries": 1}, False, True, 1),
+        ({}, False, True, 1),
+    ],
+)
+def test_a_later_try_looks_at_the_approval_again(body, approved, portal, tried):
+    result, _queued = _email_task(
+        body, AsyncMock(return_value=True), approved=approved, portal=portal
+    )
+    assert result == tried
+
+
+@pytest.mark.parametrize("tries", [True, -3, "2", None, 1.5])
+def test_a_garbled_count_is_a_first_try(tries):
+    _tried, queued = _email_task({"tries": tries}, AsyncMock(return_value=False))
+    assert [body["tries"] for _path, body, _wait in queued] == [1]
+
+
+def test_staff_hear_at_once_when_the_later_try_cannot_be_queued():
+    with patch("utils.cloud_tasks.enqueue", return_value=False), patch(
+        "tasks.views.logger"
+    ) as log:
+        from tasks.views import _try_recap_email_later
+
+        _try_recap_email_later(1443, "custom", True, 0)
+    assert log.error.called
 
 
 @pytest.mark.parametrize("notify", [True, False])

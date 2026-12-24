@@ -309,10 +309,16 @@ class Command(BaseCommand):
             elif not mark_girl_beer:
                 for recap_kind, recap, _n in send_batch:
                     try:
-                        _thread_recap_approved_notify(
-                            recap.id, recap_kind, html_only=html_only
+                        # Another copy on purpose is a new email. Otherwise it
+                        # is the same one, which cannot arrive twice in a day.
+                        asked = {"again": True} if force else {}
+                        outcome = _thread_recap_approved_notify(
+                            recap.id, recap_kind, html_only=html_only, **asked
                         )
-                        sent += 1
+                        if outcome is False:
+                            failed += 1
+                        else:
+                            sent += 1
                         last_id = recap.id
                     except Exception:
                         failed += 1

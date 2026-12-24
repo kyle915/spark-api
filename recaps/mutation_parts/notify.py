@@ -31,7 +31,7 @@ from recaps.mutation_parts.pdf_helpers import (
 )
 from tenants.models import Role, Tenant, TenantedUser
 from utils.cloud_tasks import enqueue
-from utils.mailer import is_placeholder_recipient_email
+from utils.mailer import is_placeholder_recipient_email, same_message
 from utils.onesignal import OneSignalError, one_signal_client
 
 User = get_user_model()
@@ -110,8 +110,8 @@ def _load_recap_for_approved_notify(recap_id: int, recap_kind: str):
 
 
 def _thread_recap_approved_notify(
-    recap_id: int, recap_kind: str, *, html_only: bool = False
-) -> None:
+    recap_id: int, recap_kind: str, *, html_only: bool = False, again: bool = False
+) -> bool | None:
     """Sync entry for thread fallback / one-shot resend.
 
     Must not run sync ORM inside ``asyncio.run`` — that raises
@@ -121,28 +121,31 @@ def _thread_recap_approved_notify(
     ``html_only=True`` skips PDF generate/attach so a recovery blast
     can ship the working link-only email (recap #727 sample) without
     waiting on a deploy or OOMing Cloud Run.
+
+    Returns what ``_notify_recap_approved_to_rmm_or_clients`` does, and None
+    when there was nothing to send.
     """
     from asgiref.sync import async_to_sync
     from django.db import close_old_connections
 
     from utils.db import fresh_db_connection
 
-    def _run():
+    def _run() -> bool | None:
         recap = _load_recap_for_approved_notify(recap_id, recap_kind)
         if is_girl_beer_recap(recap):
             stamp_client_notified(recap, reason="girl-beer")
-            return
+            return None
         if getattr(recap, "client_notified_at", None) or put_away(recap):
-            return
+            return None
         if not html_only:
             async_to_sync(_ensure_recap_pdf_for_notify)(recap)
-        async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
-            recap, html_only=html_only
+        return async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
+            recap, html_only=html_only, again=again
         )
 
     close_old_connections()
     try:
-        fresh_db_connection(_run)()
+        return fresh_db_connection(_run)()
     finally:
         close_old_connections()
 
@@ -404,25 +407,45 @@ def _collect_recap_approved_recipients(
     return recipients, reply_to_email
 
 
+def _send_recap_approved(
+    mailer: RecapApprovedNotificationMailer, message: str
+) -> bool | None:
+    """Send one person's email. Under the same ``message`` a later try of an
+    email the provider did take is not delivered a second time."""
+    if not message:
+        return mailer.send()
+    with same_message(message):
+        return mailer.send()
+
+
 async def _notify_recap_approved_to_rmm_or_clients(
     recap: models.Recap | models.CustomRecap,
     *,
     html_only: bool = False,
-) -> None:
+    again: bool = False,
+) -> bool | None:
+    """Email the people who hear about this approved recap.
+
+    Returns False when the mail provider took none of the emails. The recap is
+    then not stamped, so a later try can send it. True when somebody was sent
+    it, None when there was nobody to send it to.
+
+    ``again`` is for staff who ask for another copy on purpose.
+    """
     if await sync_to_async(is_girl_beer_recap)(recap):
         await sync_to_async(stamp_client_notified)(recap, reason="girl-beer")
-        return
+        return None
     if getattr(recap, "client_notified_at", None):
-        return
+        return None
     if await sync_to_async(put_away)(recap):
-        return
+        return None
 
     recipients, reply_to_email = await sync_to_async(
         _collect_recap_approved_recipients
     )(recap)
     if not recipients:
         await sync_to_async(stamp_client_notified)(recap, reason="no-recipients")
-        return
+        return None
 
     # Resolve PDF once and reuse — saves one GCS fetch per recipient.
     # Recovery blasts can skip the attach so a bytes-serialization bug
@@ -431,7 +454,8 @@ async def _notify_recap_approved_to_rmm_or_clients(
         None if html_only else await _resolve_recap_pdf_attachment(recap)
     )
 
-    delivered = 0
+    message = "" if again else f"recap ready, {type(recap).__name__} {recap.pk}"
+    delivered = refused = 0
     for email, first_name in recipients:
         mailer = RecapApprovedNotificationMailer(
             recap=recap,
@@ -441,15 +465,20 @@ async def _notify_recap_approved_to_rmm_or_clients(
             attachments=attachments,
         )
         try:
-            await sync_to_async(mailer.send)()
-            delivered += 1
+            accepted = await sync_to_async(_send_recap_approved)(mailer, message)
         except Exception:
             logger.exception(
                 "Failed to send recap-approved email for recap=%s",
                 getattr(recap, "id", None),
             )
+            accepted = False
+        if accepted is False:
+            refused += 1
+        elif accepted is not None:
+            delivered += 1
+        # None: this person is not to be emailed (muted, suppressed).
 
-    if not delivered:
+    if refused and not delivered:
         # Nobody got the mail (provider outage, bad credentials). Leave
         # client_notified_at empty: every other path short-circuits on the
         # stamp, so stamping here would mean the client never hears about
@@ -461,11 +490,25 @@ async def _notify_recap_approved_to_rmm_or_clients(
             getattr(recap, "id", None),
             type(recap).__name__,
         )
-        return
+        return False
+    if refused:
+        logger.error(
+            "Recap-approved email was refused for %d of %d recipient(s) of "
+            "recap=%s model=%s. The others got it, so it is not sent again "
+            "by itself",
+            refused,
+            len(recipients),
+            getattr(recap, "id", None),
+            type(recap).__name__,
+        )
+    if not delivered:
+        await sync_to_async(stamp_client_notified)(recap, reason="nobody-to-email")
+        return None
 
     # Stamp once anyone got it, even if some recipients failed, so a
     # catch-up cannot re-spam the ones that already got mail.
     await sync_to_async(stamp_client_notified)(recap, reason="sent")
+    return True
 
 
 async def _dispatch_recap_approved_webhooks(

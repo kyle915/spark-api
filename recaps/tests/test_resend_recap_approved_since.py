@@ -10,6 +10,7 @@ import pytest
 from asgiref.sync import async_to_sync
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.test import override_settings
 from django.utils import timezone
 
 from jobs.tests.base import JobsGraphQLTestCase
@@ -320,7 +321,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 "--force",
                 stdout=out,
             )
-        send.assert_called_once_with(recap.id, "custom", html_only=False)
+        send.assert_called_once_with(recap.id, "custom", html_only=False, again=True)
         text = out.getvalue()
         assert "force-resend" in text
         assert "force_cleared=1" in text
@@ -530,12 +531,13 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         recap = self._make_recap(
             approved=True, updated_at=timezone.now(), name="Partial"
         )
-        outcomes = iter([RuntimeError("bounced"), None])
+        outcomes = iter([RuntimeError("bounced"), True])
 
         def flaky():
             outcome = next(outcomes)
-            if outcome is not None:
+            if isinstance(outcome, Exception):
                 raise outcome
+            return outcome
 
         mock_send = self._notify(
             recap,
@@ -552,3 +554,103 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
         mock_send = self._notify(recap, recipients=[], send=None)
         mock_send.assert_not_called()
         assert recap.client_notified_at is not None
+
+    # --- an email the provider does not take --------------------------------
+    #
+    # Outside a queue, ``send`` does not raise when the provider refuses the
+    # message: it answers False.
+
+    @pytest.mark.parametrize(
+        "answers, stamped, outcome",
+        [
+            ([False, False], False, False),
+            ([False, None], False, False),
+            ([False, True], True, True),
+            ([True, None], True, True),
+            # Everyone muted this email or is suppressed: nothing to try again.
+            ([None, None], True, None),
+        ],
+    )
+    def test_what_the_provider_answered_decides_whether_it_was_sent(
+        self, answers, stamped, outcome
+    ):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Answers")
+        with (
+            patch(
+                "recaps.mutation_parts.notify._collect_recap_approved_recipients",
+                return_value=([("a@client.com", "A"), ("b@client.com", "B")], None),
+            ),
+            patch(
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+                side_effect=answers,
+            ),
+            patch("recaps.mutation_parts.notify.logger") as log,
+        ):
+            result = async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
+                recap, html_only=True
+            )
+        recap.refresh_from_db()
+        assert result is outcome
+        assert (recap.client_notified_at is not None) is stamped
+        # Staff hear of every refusal, and the line names nobody.
+        assert log.error.called is (False in answers)
+        assert "client.com" not in str(log.error.call_args_list)
+
+    @override_settings(MAIL_DRIVER="resend")
+    def test_a_later_try_is_the_same_email_and_another_copy_is_not(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Same")
+        people = [("a@client.com", "A"), ("b@client.com", "B")]
+        keys: list[str] = []
+
+        def provider(answer):
+            def send(params, options):
+                keys.append(options["idempotency_key"])
+                return answer
+
+            return patch("utils.mailer.resend.Emails.send", side_effect=send)
+
+        def notify(**asked):
+            with patch(
+                "recaps.mutation_parts.notify._collect_recap_approved_recipients",
+                return_value=(people, None),
+            ):
+                return async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
+                    recap, html_only=True, **asked
+                )
+
+        with provider({}):
+            assert notify() is False
+        with provider({"id": "sent-1"}):
+            assert notify() is True
+        first, later = keys[:2], keys[2:]
+        assert first == later and len(set(first)) == 2
+
+        type(recap).objects.filter(pk=recap.pk).update(client_notified_at=None)
+        recap.refresh_from_db()
+        with provider({"id": "sent-2"}):
+            assert notify(again=True) is True
+        assert not set(keys[4:]) & set(first)
+
+    def test_the_command_does_not_count_a_refused_recap_as_sent(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Refused")
+        out = io.StringIO()
+        with (
+            patch(
+                "recaps.mutation_parts.notify._collect_recap_approved_recipients",
+                return_value=([("a@client.com", "A")], None),
+            ),
+            patch(
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+                return_value=False,
+            ),
+        ):
+            call_command(
+                "resend_recap_approved_since",
+                since=(timezone.now() - timedelta(days=2)).date().isoformat(),
+                recap_id=recap.id,
+                html_only=True,
+                stdout=out,
+            )
+        recap.refresh_from_db()
+        assert " sent=0 failed=1 " in out.getvalue()
+        assert recap.client_notified_at is None
