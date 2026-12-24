@@ -147,6 +147,17 @@ def test_compare_passes_within_tolerance():
     assert compare_spend_to_receipts(100, [_read(94)], 1)["status"] == "flag"
 
 
+def test_two_photos_of_one_receipt_count_once():
+    one = {**_read(38.30), "fingerprint": "same"}
+    out = compare_spend_to_receipts(38.30, [one, dict(one)], 2)
+    assert out["status"] == "pass"
+    assert "1 receipt total $38.30" in out["detail"]
+    # Two receipts that only cost the same are still two.
+    for other in ({**_read(38.30), "fingerprint": "other"}, _read(38.30)):
+        assert compare_spend_to_receipts(38.30, [one, other], 2)["status"] == "flag"
+    assert compare_spend_to_receipts(38.30, [_read(38.30), _read(38.30)], 2)["status"] == "flag"
+
+
 def test_compare_is_na_when_it_would_be_a_guess():
     assert compare_spend_to_receipts(None, [_read(10)], 1)["status"] == "na"
     assert compare_spend_to_receipts(50, [], 0)["status"] == "na"

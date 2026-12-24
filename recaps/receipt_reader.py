@@ -1569,7 +1569,8 @@ def compare_spend_to_receipts(
     """Pure comparison → ``{"status", "label", "detail"}``.
 
     ``readings`` are the stored rows for this recap's receipt files
-    (``status``, ``total``); ``receipt_files`` is how many receipt-bucket
+    (``status``, ``total``, ``fingerprint``). Two photos of one receipt share
+    a fingerprint and count once; ``receipt_files`` is how many receipt-bucket
     images the recap has. ``na`` whenever the comparison would be a guess:
     no spend entered, no receipt images, or not every receipt has been read.
     """
@@ -1580,6 +1581,7 @@ def compare_spend_to_receipts(
     unreadable = sum(1 for r in readings if r.get("status") == "unreadable")
     if len(readings) < receipt_files:
         return {"status": "na", "label": label, "detail": "Receipts not read yet"}
+    read = list({r.get("fingerprint") or i: r for i, r in enumerate(read)}.values())
     if not read:
         return {
             "status": "na",

@@ -752,7 +752,11 @@ def _gather_many(
                         ReceiptReading.STATUS_FAILED,
                     ):
                         receipt_readings.append(
-                            {"status": reading.status, "total": reading.total}
+                            {
+                                "status": reading.status,
+                                "total": reading.total,
+                                "fingerprint": reading.fingerprint,
+                            }
                         )
             facts.receipt_readings = (receipt_count, receipt_readings)
 
@@ -1368,7 +1372,7 @@ def _check_receipt_total(recap_id: int, is_custom: bool, facts: _Facts) -> dict:
                         ReceiptReading.STATUS_FAILED,
                     )
                 )
-                .values("status", "total")
+                .values("status", "total", "fingerprint")
             )
             receipt_count = len(receipt_ids)
         result = compare_spend_to_receipts(

@@ -53,7 +53,7 @@ from recaps.photo_reuse import _family_ids, normalize_content_sha256
 from recaps.recap_location import (
     ChainIndex,
     chain_in_text,
-    same_street_address,
+    street_in_text,
     title_store_text,
 )
 from recaps.receipt_reader import (
@@ -1005,7 +1005,7 @@ def check_store_mismatch(
         or getattr(req, "retailer_address", None)
         or ""
     ).strip()
-    if r_address and s_address and same_street_address(r_address, s_address):
+    if street_in_text(r_address, s_address, getattr(event, "name", "")):
         return None
 
     retailers: list[tuple[int, str]] = []

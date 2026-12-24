@@ -439,6 +439,81 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         assert mismatch and mismatch[0]["severity"] == "high"
         assert "#934" in mismatch[0]["explanation"] and "#925" in mismatch[0]["explanation"]
 
+    def store_flags(self, name, *, at, town="", store="", printed_store="", **printed):
+        """The "Receipt from another store" flags for one event and receipt."""
+        place = event_models.Location.objects.create(
+            name=town, code=town.lower().replace(" ", "-"), zip="00000", created_by=self.sys
+        ) if town else None
+        r = self.recap(name, store_number=store, location=place)
+        r.event.address = at
+        r.event.save(update_fields=["address"])
+        self.file(r, "p.jpg")
+        self.read_all({"p.jpg": {**receipt(store=printed_store), "state": "", **printed}})
+        flags, _ = compute_recap_flags(r.id)
+        return [f["explanation"] for f in flags if f["kind"] == "store_mismatch"]
+
+    @pytest.mark.parametrize(
+        "printed,town",
+        [
+            ("Village of Millbrook", "Millbrook"),
+            ("CITY OF MILLBROOK", "Millbrook"),
+            ("Millbrook", "Town of Millbrook"),
+            ("PORTMILL", "Port Mill"),
+            ("Ft. Millbrook", "Fort Millbrook"),
+            ("Saint Mill", "St. Mill"),
+            ("N Millbrook", "North Millbrook"),
+        ],
+    )
+    def test_one_town_written_two_ways_is_not_another_store(self, printed, town):
+        assert not self.store_flags(
+            "Total Wine", at="", town=town, printed_store="917", city=printed
+        )
+
+    @pytest.mark.parametrize(
+        "printed,town",
+        [("Village of Millbrook", "Fairview"), ("North Millbrook", "South Millbrook"),
+         ("Millbrook Gardens", "Millbrook"), ("Village", "Millbrook")],
+    )
+    def test_another_town_is_still_flagged(self, printed, town):
+        assert self.store_flags("Total Wine", at="", town=town, printed_store="917", city=printed)
+
+    @pytest.mark.parametrize(
+        "name,address,printed",
+        [
+            # The store's name typed before its address.
+            ("10/20/2026 - Corner Liquors", "Corner Liquors 7559 Polk Line Rd, Fairview, FL 30001, USA",
+             "7559 Polk Line Rd"),
+            # The map put the event on the next street; the person typed the store's.
+            ("10/20/2026 - Mill Road Southwest, Fairview, Georgia 30001 (Kroger 1227 Rockbridge Rd) · Retail Sampling",
+             "Mill Road Southwest, Fairview, Georgia 30001", "1227 Rockbridge Road"),
+            # A house number after the chain's name is not a store number.
+            ("10/20/2026 - 1920 Chestnut Place, Fairview, CO 80001 (King Soopers 1950 chestnut) · Retail Sampling",
+             "1920 Chestnut Place, Fairview, CO 80001", "1950 Chestnut Place"),
+        ],
+    )
+    def test_the_receipts_own_street_on_the_event_settles_it(self, name, address, printed):
+        found = {"city": "Millbrook", "address": printed, "merchant": "KROGER" if "Kroger" in name else "KING SOOPERS"}
+        assert not self.store_flags(name, at=address, town="Fairview", printed_store="115", **found)
+        # The same street with another house number is another store.
+        found["address"] = "99" + printed
+        assert self.store_flags(name, at=address, printed_store="115", town="Fairview ", **found)
+
+    def test_a_towns_place_is_found_from_a_looked_up_request_address(self):
+        from recaps.receipt_flags import _city_point_from_db
+
+        request = event_models.Request.objects.create(
+            tenant=self.tenant, name="Corner Liquors", address="7 Polk Line Rd", date=timezone.now(),
+            request_type=event_models.RequestType.objects.create(
+                name="Retail", tenant=self.tenant, created_by=self.sys),
+            created_by=self.sys)
+        event_models.RequestMapPoint.objects.create(
+            request=request, lat=26.65, lng=-80.2, address_hash="x",
+            status=event_models.RequestMapPoint.STATUS_OK,
+            resolved_address="7 Polk Line Rd, Millbrook, FL 30001, USA")
+        assert _city_point_from_db("Village of Millbrook", "FL") == (26.65, -80.2)
+        assert _city_point_from_db("Mill", "FL") is None
+        assert _city_point_from_db("Village of Millbrook", "GA") is None
+
     def test_receipt_math_flag(self):
         r = self.recap("Total Wine #903 Palm Beach Gardens", store_number="903")
         self.file(r, "m.jpg")

@@ -804,6 +804,39 @@ def same_street_address(a: str | None, b: str | None) -> bool:
     return not (sa and sb and sa != sb)
 
 
+def street_in_text(address: str | None, *texts: str | None) -> bool:
+    """True when one of ``texts`` holds that street address anywhere in it:
+    after the store's name ("Corner Liquors 7559 Polk Line Rd, Fairview"), or
+    in a walk-in title ("... (Kroger 1227 Rockbridge Rd) · Retail Sampling")."""
+    if street_key(address) is None:
+        return False
+    for text in texts:
+        for part in re.split(r"[()·]", text or ""):
+            for start in re.finditer(r"(?<![\w#/-])\d{1,6}(?=\s+[^\W_])", part):
+                if same_street_address(address, part[start.start() :]):
+                    return True
+    return False
+
+
+_TOWN_KIND_RE = re.compile(r"^(?:the\s+)?(?:village|city|town|township|borough)\s+of\s+(?=\S)", re.I)
+_TOWN_SPELLINGS = {"saint": "st", "fort": "ft", "mount": "mt"}
+
+
+def town_name(city: str | None) -> str:
+    """A town's own name: "Village of Wellington" -> "Wellington"."""
+    return _TOWN_KIND_RE.sub("", " ".join((city or "").split()))
+
+
+def town_key(city: str | None) -> str:
+    """One spelling for a town, however it is printed: "Village of Wellington"
+    and "Wellington", "PORTORANGE" and "Port Orange", "Ft. Myers" and "Fort
+    Myers", "N Miami Beach" and "North Miami Beach"."""
+    words = re.findall(r"[^\W_]+", town_name(city).casefold().replace("'", ""))
+    if len(words) > 1:
+        words[0] = _TOWN_SPELLINGS.get(words[0], _DIRECTIONS.get(words[0], words[0]))
+    return "".join(words)
+
+
 _WALKIN_TITLE_RE = re.compile(r"^\s*\d{1,2}/\d{1,2}/\d{4}\s*-\s*")
 
 

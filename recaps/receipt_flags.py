@@ -176,6 +176,7 @@ class EventStore:
         address: str = "",
         addresses: tuple[str, ...] = (),
         point: tuple[float, float] | None = None,
+        title: str = "",
     ):
         self.chain = chain
         self.store_number = store_number
@@ -184,6 +185,7 @@ class EventStore:
         self.address = address
         self.addresses = addresses or ((address,) if address else ())
         self.point = point
+        self.title = title
 
     def all_addresses(self) -> tuple[str, ...]:
         seen: list[str] = []
@@ -251,10 +253,10 @@ def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] 
     (zero external network calls). Used only to avoid flagging adjacent
     postal-suburb aliases such as Stone Mountain vs Mountain Park, GA."""
     from events.models import AccountListEntry, EventMapPoint, RequestMapPoint
-    from recaps.recap_location import _coords
+    from recaps.recap_location import _coords, town_key, town_name
 
-    norm = _norm_city(city)
-    if not norm:
+    city = town_name(city)
+    if not city:
         return None
     st = (state_code or "").strip().upper()
 
@@ -296,17 +298,20 @@ def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] 
     if st:
         rmp_qs = rmp_qs.filter(resolved_address__icontains=f", {st}")
     for lat, lng, resolved in rmp_qs.values_list("lat", "lng", "resolved_address")[:5]:
-        if _locality_in_address(norm, resolved) and _coords((lat, lng)):
+        if _locality_in_address(town_key(city), resolved) and _coords((lat, lng)):
             return _coords((lat, lng))
     return None
 
 
-def _locality_in_address(norm_city: str, address: str) -> bool:
-    if not norm_city or not address:
+def _locality_in_address(town: str, address: str) -> bool:
+    """True when a part of the address starts with that town (a ``town_key``)."""
+    from recaps.recap_location import town_key
+
+    if not town or not address:
         return False
-    parts = [" ".join(seg.lower().replace(".", " ").split()) for seg in address.split(",")]
-    for seg in parts:
-        if seg == norm_city or seg.startswith(f"{norm_city} "):
+    for seg in address.split(","):
+        words = seg.split()
+        if any(town_key(" ".join(words[:n])) == town for n in range(1, len(words) + 1)):
             return True
     return False
 
@@ -338,6 +343,7 @@ def event_store_of(recap) -> EventStore:
         address=primary_address,
         addresses=addresses,
         point=point,
+        title=getattr(event, "name", "") or "",
     )
 
 
@@ -500,12 +506,8 @@ def _parse_day(text: str) -> date | None:
         return None
 
 
-def _norm_city(city: str) -> str:
-    return " ".join((city or "").lower().replace(".", " ").split())
-
-
 def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> list[dict]:
-    from recaps.recap_location import _miles, chain_in_text, same_street_address
+    from recaps.recap_location import _miles, chain_in_text, street_in_text, town_key
 
     store = store or event_store_of(recap)
     known_addresses = store.all_addresses()
@@ -527,7 +529,7 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
             "receiptCity": r.city,
             "eventCity": store.city,
         }
-        if r.address and any(same_street_address(r.address, addr) for addr in known_addresses):
+        if street_in_text(r.address, *known_addresses, store.title):
             continue
         if r.store_number and store.store_number and r.store_number != store.store_number:
             flags.append(
@@ -545,12 +547,12 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
             )
             continue
         if (
-            r.city and store.city and _norm_city(r.city) != _norm_city(store.city)
+            r.city and store.city and town_key(r.city) != town_key(store.city)
             and not (r.store_number and r.store_number == store.store_number)
         ):
-            norm_r_city = _norm_city(r.city)
+            receipt_town = town_key(r.city)
             if not other_chain and any(
-                _locality_in_address(norm_r_city, addr) for addr in known_addresses
+                _locality_in_address(receipt_town, addr) for addr in known_addresses
             ):
                 continue
             if not other_chain:

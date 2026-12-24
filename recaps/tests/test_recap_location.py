@@ -899,3 +899,54 @@ class TestRecapLocation(AmbassadorsGraphQLTestCase):
         recap.refresh_from_db()
         assert recap.retailer.name == "H-E-B"
         assert http.post(url, {}, HTTP_X_CRON_SECRET="s3cret").status_code == 400
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ("Village of Wellington", "Wellington"),
+        ("THE CITY OF INDUSTRY", "Industry"),
+        ("PORTORANGE", "Port Orange"),
+        ("Ft. Myers", "Fort Myers"),
+        ("Saint Petersburg", "St. Petersburg"),
+        ("Mt Pleasant", "Mount Pleasant"),
+        ("N. Miami  Beach", "North Miami Beach"),
+        ("O'Fallon", "OFallon"),
+    ],
+)
+def test_town_key_is_one_spelling_per_town(a, b):
+    assert recap_location.town_key(a) == recap_location.town_key(b) != ""
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ("Kansas City", "Kansas"),
+        ("Greenwood Village", "Greenwood"),
+        ("North Miami", "Miami"),
+        ("North Miami", "South Miami"),
+        ("Palm Beach Gardens", "Palm Beach"),
+        ("Village", ""),
+        ("North", ""),
+    ],
+)
+def test_town_key_keeps_different_towns_apart(a, b):
+    assert recap_location.town_key(a) != recap_location.town_key(b)
+
+
+@pytest.mark.parametrize(
+    "address,text,found",
+    [
+        ("7559 Polk Line Rd", "Corner Liquors 7559 Polk Line Road, Fairview, FL 30001", True),
+        ("1227 Rockbridge Road", "12/6/2026 - Mill Rd, Fairview (Kroger 1227 Rockbridge Rd) · Retail", True),
+        ("4647 S CLYDE MORRIS #503", "Corner Liquors, 4647 S Clyde Morris Blvd Unit 503, Port Orange", True),
+        ("844 Mill Ave", "2685 Mill Avenue, Fairview, GA 30315", False),
+        ("2026 Main St", "10/20/2026 - Main St", False),
+        ("503 Main St", "Corner Liquors #503 Main St", False),
+        ("Polk Line Rd", "7559 Polk Line Rd", False),
+        ("", "", False),
+        (None, None, False),
+    ],
+)
+def test_street_in_text(address, text, found):
+    assert recap_location.street_in_text(address, text) is found

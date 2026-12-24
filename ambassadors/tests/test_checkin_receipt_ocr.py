@@ -425,6 +425,18 @@ class TestCheckinReceiptOcr(AmbassadorsGraphQLTestCase):
         body = self._post().json()
         assert body["advisories"] == []
 
+    def test_the_stores_street_in_the_shifts_title_settles_it(self, monkeypatch):
+        """The map put the shift next door; the person typed the store's street."""
+        self.event.name = "Sprouts Farmers Market #412 (4006 S Lamar Blvd)"
+        self.event.address = "1 Next Door Ln, Austin, TX 78704"
+        self.event.save(update_fields=["name", "address"])
+        found = dict(merchant="Sprouts Farmers Market", store_number="999")
+        self._mock_vision(monkeypatch, _vision_receipt(**found, address="4006 South Lamar Boulevard"))
+        assert self._post().json()["advisories"] == []
+        self._mock_vision(monkeypatch, _vision_receipt(**found, address="4007 South Lamar Boulevard"))
+        again = self._post(image_b64=_jpeg_b64(120)).json()
+        assert [a["kind"] for a in again["advisories"]] == ["store_mismatch"]
+
     def test_flags_duplicate_receipt_by_ocr_ticket_hash_across_recaps(
         self, monkeypatch
     ):
