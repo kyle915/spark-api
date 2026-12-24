@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from io import StringIO
+import time
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -830,6 +831,30 @@ class TestFailedRemindersAreRetried:
             assert mail.to() == [c.ba_email]
         row.refresh_from_db()
         assert row.sent_at is not None
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    @pytest.mark.parametrize("corrected", [False, True])
+    def test_only_other_words_make_a_second_try_another_email(
+        self, corrected, took_it, caplog
+    ):
+        """Ten minutes later by every clock, the one that signs the links too."""
+        c = self._due_at_t24(ba_email="ba@shopper-test.co")
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, took_it
+            call_command("send_event_confirmations", stdout=StringIO())
+            mail.down = False
+            if corrected:
+                EventConfirmation.objects.filter(pk=c.pk).update(
+                    address="22 Corrected Street"
+                )
+            self._minutes_pass(10)
+            with patch("django.core.signing.time.time", return_value=time.time() + 600):
+                call_command("send_event_confirmations", stdout=StringIO())
+        assert len(mail.inbox) == 1 + (corrected and took_it)
+        assert ("22 Corrected Street" in mail.inbox[-1]["html"]) is corrected
+        # Resend's "I already had that one, with other words" is an error for staff.
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert not [e for e in errors if "Resend already had" in e]
 
     def test_a_booked_email_without_an_answer_is_told_to_staff(self, caplog):
         """No sweep sends this one again, so somebody has to look."""

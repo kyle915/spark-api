@@ -107,6 +107,15 @@ class ReleaseTarget:
         return None
 
 
+class _SameLinkSigner(signing.TimestampSigner):
+    """The same shift always gets the same link, so an email that is sent again
+    keeps its words (utils.send_once). Nothing reads the time in it: a link ends
+    ``RELEASE_TOKEN_GRACE_AFTER_SHIFT`` after the shift."""
+
+    def timestamp(self) -> str:
+        return signing.b62_encode(0)
+
+
 def make_shift_release_token(
     *,
     booking: JobBoardBooking | None = None,
@@ -119,7 +128,7 @@ def make_shift_release_token(
         payload["c"] = str(confirmation.uuid)
     if not payload:
         return ""
-    return signing.dumps(payload, salt=RELEASE_TOKEN_SALT)
+    return _SameLinkSigner(salt=RELEASE_TOKEN_SALT).sign_object(payload)
 
 
 def _board_token_for_tenant(tenant) -> str:

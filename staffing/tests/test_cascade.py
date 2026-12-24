@@ -237,9 +237,10 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
             start_time=start_time,
         )
 
-    def _check_in(self, person, event=None, at=None):
+    def _check_in(self, person, event=None, at=None, source=None):
         Attendance.objects.create(
             ambassador=person,
+            source=source and Source.objects.get_or_create(name=source)[0],
             event=event or self.event,
             clock_time=at or self.now,
             coordinates=[],
@@ -487,6 +488,37 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
                     evaluate_noshow_cascades(now=now, tenant_id=self.tenant.id)
             assert mail.to() == STAFF_LIST[:1]
 
+    def _two_tries(self, between=None):
+        """The first gets no answer, though the mail service took it. What staff
+        have after the second, ten minutes later."""
+        with (
+            override_settings(CHECKIN_HOURS_NOTIFY_EMAILS=STAFF_LIST[:1]),
+            mail_service() as mail,
+        ):
+            mail.down = mail.takes_it = True
+            evaluate_noshow_cascades(now=self.now, tenant_id=self.tenant.id)
+            mail.down = False
+            if between:
+                between()
+            later = self.now + timedelta(minutes=10)
+            with patch("utils.send_once.timezone.now", return_value=later):
+                evaluate_noshow_cascades(now=later, tenant_id=self.tenant.id)
+        return [m["html"] for m in mail.inbox]
+
+    def test_the_second_try_says_the_same_so_nobody_has_to_check(self, caplog):
+        [html] = self._two_tries()
+        assert "The shift started 20 minutes ago." in html
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+    def test_staff_hear_about_a_store_corrected_between_two_tries(self):
+        def correct():
+            self.event.address = "22 Corrected Street"
+            self.event.save()
+
+        first, second = self._two_tries(correct)
+        assert "22 Corrected Street" not in first
+        assert "22 Corrected Street" in second
+
     @pytest.mark.parametrize("unsure", [False, True])
     def test_the_tries_are_spread_over_two_hours(self, unsure, caplog):
         """A half-hour outage must not use them up."""
@@ -553,7 +585,7 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
         assert ("no company address" in caplog.text) is outside
 
     def test_the_ten_minute_job_emails_staff_once_and_texts_nobody(self, settings):
-        """All six steps for real, started twice, as Google does it."""
+        """Every step for real, started twice, as Google does it."""
         settings.INTERNAL_CRON_SECRET = "key"
         settings.CHECKIN_HOURS_NOTIFY_EMAILS = STAFF_LIST
         settings.SHIFT_SMS_ENABLED = True
@@ -616,6 +648,55 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
             }
 
         assert (hours[self.ba.id], hours[came.id]) == (0.0, 4.0)
+
+    def _hours_after_the_shift(self):
+        with patch(
+            "recaps.tenant_ba_leaderboard.timezone.now",
+            return_value=self.now + timedelta(hours=6),
+        ):
+            return {
+                row["ba_id"]: row["hours_worked"]
+                for row in tenant_ba_leaderboard(self.tenant.id)
+                if row["hours_worked"]
+            }
+
+    def _ten_minute_job(self, minutes_after_the_start):
+        start = datetime.now(_tz.utc) - timedelta(minutes=minutes_after_the_start)
+        type(self.event).objects.filter(pk=self.event.pk).update(
+            start_time=start, end_time=start + timedelta(hours=4)
+        )
+        with patch("utils.mailer.MailDrivers.send", autospec=True, return_value=True):
+            answer = Client().post(
+                "/internal/cron/shift-ops-tick?dry_run=false",
+                headers={"X-Cron-Secret": "key"},
+            )
+        assert answer.status_code == 200
+
+    @pytest.mark.parametrize("own_event", [False, True])
+    def test_a_person_with_two_profiles_gets_their_hours_once(self, settings, own_event):
+        """Booked on one profile, checked in on the web with another, on the
+        shift itself or on an event of its own."""
+        settings.INTERNAL_CRON_SECRET = "key"
+        person = self._on_the_web("(555) 555-0100")
+        event = self._another_event(start_time=self.now) if own_event else self.event
+        came = self.now - timedelta(minutes=60)
+        self._book_again(
+            ambassador=person, event=event, source=AmbassadorEvent.SOURCE_WALKUP
+        )
+        self._check_in(person, event=event, at=came, source="clock_in")
+        self._ten_minute_job(60)
+        self._check_in(person, event=event, at=came + timedelta(hours=4), source="clock_out")
+        assert self._hours_after_the_shift() == {person.id: 4.0}
+
+    def test_a_person_who_said_they_cannot_come_gets_no_hours(self, settings):
+        settings.INTERNAL_CRON_SECRET = "key"
+        with patch("staffing.cascade.compute_smart_ba_matches", return_value=[]):
+            # What the check-in page does with "I cannot make it".
+            trigger_noshow_cascade_for_event(
+                event=self.event, ambassador_event=self.ae, trigger_reason="manual"
+            )
+        self._ten_minute_job(60)
+        assert self._hours_after_the_shift() == {}
 
     def test_the_log_names_nobody_when_replies_cannot_be_read(self, caplog):
         with (

@@ -91,7 +91,17 @@ If the answer is no, move the job from `GOOGLE_JOBS` to `LEFT_ON_GITHUB` and tak
 
 To go back, start the old one first: `--jobs clock-links-sync --resume --apply`, then `--jobs shift-ops-tick --pause --apply`. A group never starts `clock-links-sync` again; only its own name does. When `shift-ops-tick` is stopped while the old one is off, the script prints the command that starts it.
 
+One of its steps, `no-show-alerts`, sends nothing while the phone app is off. It marks who has not checked in 45 minutes after the start, and the leaderboard and the ranking of backup ambassadors read that mark. Without it a missed shift counts as worked.
+
 Each step of `shift-ops-tick` waits for the one before it. After eight minutes (five for the open-shift offers) it starts no new step, and `not_started` in its answer counts those it left for the next tick.
+
+## When the mail service does not answer
+
+Nobody can tell then whether the email went out, so the next run sends it again and the mail service keeps it from arriving twice. It remembers an email for a day.
+
+- A reminder or a late-shift email whose words changed in between (the shift moved, the store was corrected) goes out as a new email.
+- A report counts as the same one whatever it says. When its numbers changed, the mail service refuses the second copy, and staff get an error that names the report and asks them to look in Resend.
+- After a day a report is not sent again. Every start of the job then fails and names the brand. Look in Resend whether the report arrived, and send it by hand if it did not.
 
 ## GitHub's schedules
 

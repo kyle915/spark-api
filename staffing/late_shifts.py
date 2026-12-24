@@ -231,9 +231,22 @@ def tell_staff(late: list[AmbassadorEvent], now: datetime) -> tuple[int, bool]:
     ]
     if not news:
         return 0, False
-    mail = LateShiftMailer([booking for _, booking in news], now=now)
+    # An email that got no answer goes again with the words it had, "started 20
+    # minutes ago" included: with other words it would be a second email.
+    start = news[0][1].event.start_time
+    before = {entry.params.get("written_at") for entry, _ in news}
+    written_at = now
+    if len(before) == 1 and (first := before.pop()):
+        then = datetime.fromisoformat(first)
+        if (start <= then) == (start <= now):
+            written_at = then
+    for entry, _ in news:
+        entry.params["written_at"] = written_at.isoformat()
+    mail = LateShiftMailer([booking for _, booking in news], now=written_at)
     try:
-        outcome = send_claimed([entry for entry, _ in news], mail.send_now)
+        outcome = send_claimed(
+            [entry for entry, _ in news], mail.send_now, follow_words=True
+        )
     except Exception as exc:  # noqa: BLE001 — the other shifts still get theirs
         logger.warning(
             "late-shift email not sent event=%s: %s", mail.event.pk, type(exc).__name__

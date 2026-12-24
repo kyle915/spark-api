@@ -197,12 +197,13 @@ def test_shift_ops_tick_guards_secret_and_records_step_heartbeats():
     resp = asyncio.run(ShiftOpsTickView.as_view()(authed))
     assert resp.status_code == 200
     recorded = set(CronRun.objects.values_list("name", flat=True))
-    # The steps that could only reach the retired phone app are gone.
+    # The steps that only wrote to the retired phone app are gone.
     assert recorded == {
         "ambassador-job-reminders",
         "send-open-shift-alerts",
         "shift-sms",
         "send-event-confirmations",
         "noshow-cascade",
+        "no-show-alerts",
         "clock-links",
     }

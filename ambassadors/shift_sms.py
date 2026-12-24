@@ -35,7 +35,7 @@ have taken the message — is final, and staff are told.
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import operator
@@ -192,6 +192,8 @@ def send_quo_sms(*, to: str, body: str) -> str:
 _STOP_WORDS = {"stop", "stopall", "unsubscribe", "cancel", "end", "quit", "revoke", "optout"}
 _START_WORDS = {"start", "unstop", "subscribe"}
 _from_number_id_cache: dict[str, str] = {}
+# Of one conversation, 100 messages each. A text a day for more than five years.
+MAX_PAGES = 20
 
 
 def _quo_get(path: str, query: list[tuple[str, str]]) -> dict:
@@ -253,14 +255,28 @@ def opted_out_in_replies(messages: list[dict]) -> bool:
     return False
 
 
+def _conversation(to: str, since: datetime | None = None) -> list[dict]:
+    """Every message between us and ``to`` (from ``since`` on). Quo gives 100 at
+    a time and does not say whether the newest come first, so all are read.
+    Raises when Quo can't be read to the end."""
+    query = [("phoneNumberId", _from_number_id()), ("participants", to), ("maxResults", "100")]
+    if since is not None:
+        query.append(("createdAfter", since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")))
+    messages: list[dict] = []
+    page: list[tuple[str, str]] = []
+    for _ in range(MAX_PAGES):
+        data = _quo_get("/v1/messages", query + page)
+        messages += data.get("data") or []
+        if not data.get("nextPageToken"):
+            return messages
+        page = [("pageToken", str(data["nextPageToken"]))]
+    raise QuoSendError(f"More than {MAX_PAGES} pages of messages in one Quo conversation")
+
+
 def quo_says_opted_out(to: str) -> bool:
     """Read the conversation with ``to`` in Quo and look for STOP. Raises
     when Quo can't be read (the caller then holds the text)."""
-    data = _quo_get(
-        "/v1/messages",
-        [("phoneNumberId", _from_number_id()), ("participants", to), ("maxResults", "100")],
-    )
-    return opted_out_in_replies(data.get("data") or [])
+    return opted_out_in_replies(_conversation(to))
 
 
 def quo_has_text(to: str, body: str, since) -> bool:
@@ -268,13 +284,9 @@ def quo_has_text(to: str, body: str, since) -> bool:
     still answers with a server error. Raises when Quo can't be read."""
     from django.utils.dateparse import parse_datetime
 
-    data = _quo_get(
-        "/v1/messages",
-        [("phoneNumberId", _from_number_id()), ("participants", to), ("maxResults", "100")],
-    )
     # Their clock and ours differ a little.
     since = since - timedelta(minutes=2)
-    for message in data.get("data") or []:
+    for message in _conversation(to, since):
         sent = parse_datetime(str(message.get("createdAt") or ""))
         if (
             message.get("direction") == "outgoing"

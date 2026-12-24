@@ -6966,6 +6966,10 @@ class ShiftOpsTickView(View):
             ("shift-sms", SendShiftSmsView, {}),
             ("send-event-confirmations", SendEventConfirmationsView, {}),
             ("noshow-cascade", NoShowCascadeCronView, {}),
+            # Sends nothing while the phone app is off. It marks who has not
+            # checked in 45 minutes after the start; without the mark a missed
+            # shift counts as worked (recaps.tenant_ba_leaderboard).
+            ("no-show-alerts", SendNoShowAlertsView, {}),
             ("send-open-shift-alerts", SendOpenShiftAlertsView, {}),
             (
                 "clock-links",

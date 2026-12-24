@@ -249,6 +249,40 @@ class TestFailedReminderEmailIsRetried(BaseReminderTestCase):
                 call_command("send_ambassador_job_reminders", stdout=StringIO())
             assert mail.to() == [user.email]
 
+    def test_a_shift_that_moved_and_moved_back_ends_with_the_right_time(self):
+        """Every try gets its answer here, so each move is a new email."""
+        start = datetime.now(dt_timezone.utc) + timedelta(hours=20)
+        aj = self._build_ambassador_job(event_start_time=start)
+        aj.ambassador.user.email = "moved@shopper-test.co"
+        aj.ambassador.user.save(update_fields=["email"])
+        with mail_service() as mail:
+            for hours in (0, -2, 0):
+                event_models.Event.objects.filter(pk=aj.job.event_id).update(
+                    start_time=start + timedelta(hours=hours)
+                )
+                AmbassadorJob.objects.filter(pk=aj.pk).update(reminder_sent_at=None)
+                call_command("send_ambassador_job_reminders", stdout=StringIO())
+        first, moved, last = [m["html"] for m in mail.inbox]
+        assert first == last != moved
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_an_address_corrected_between_two_tries_reaches_the_person(self, took_it, caplog):
+        aj = self._build_ambassador_job(
+            event_start_time=datetime.now(dt_timezone.utc) + timedelta(hours=20)
+        )
+        aj.ambassador.user.email = "corrected@shopper-test.co"
+        aj.ambassador.user.save(update_fields=["email"])
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, took_it
+            call_command("send_ambassador_job_reminders", stdout=StringIO())
+            type(aj.job).objects.filter(pk=aj.job.pk).update(address="22 Corrected Street")
+            mail.down = False
+            self._minutes_pass(aj, 10)
+            call_command("send_ambassador_job_reminders", stdout=StringIO())
+        assert len(mail.inbox) == 1 + took_it
+        assert "22 Corrected Street" in mail.inbox[-1]["html"]
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
     def test_staff_hear_when_nobody_knows_whether_it_arrived(self, caplog):
         aj = self._build_ambassador_job(
             event_start_time=datetime.now(dt_timezone.utc) + timedelta(hours=20)

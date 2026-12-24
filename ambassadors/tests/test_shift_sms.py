@@ -7,7 +7,7 @@ with no recap filed: one 30 minutes later, one the next morning.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from typing import Any
 from unittest.mock import patch
@@ -753,6 +753,38 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
                 patch("ambassadors.shift_sms._quo_get", return_value=answer(**changed)),
             ):
                 assert quo_has_text("+16064489015", "Shift at 4", self.now) is found, changed
+
+    def test_a_long_conversation_is_read_to_the_end(self):
+        """Quo gives 100 messages at a time and may start with the oldest."""
+        from ambassadors import shift_sms
+
+        old = {"direction": "outgoing", "text": "Hi", "createdAt": "2026-11-01T10:00:00Z"}
+        ours = {
+            "direction": "outgoing", "text": "Shift at 4", "createdAt": "2026-11-10T21:00:05Z"
+        }
+        stop = {"direction": "incoming", "text": "STOP", "createdAt": "2026-11-10T22:00:00Z"}
+        pages = {None: ([old] * 100, "two"), "two": ([ours, stop], None)}
+        asked = []
+
+        def quo(path, query):
+            asked.append(dict(query))
+            messages, more = pages[asked[-1].get("pageToken")]
+            return {"data": messages, "nextPageToken": more}
+
+        with (
+            patch("ambassadors.shift_sms._from_number_id", return_value="PN1"),
+            patch("ambassadors.shift_sms._quo_get", side_effect=quo),
+        ):
+            assert shift_sms.quo_has_text("+17755550101", "Shift at 4", self.now)
+            # Only what is new enough to be that text.
+            assert {q["createdAfter"] for q in asked} == {
+                f"{self.now.astimezone(UTC) - timedelta(minutes=2):%Y-%m-%dT%H:%M:%SZ}"
+            }
+            assert shift_sms.quo_says_opted_out("+17755550101")
+            # Never "no" when it was not read to the end: the text is held.
+            pages["two"] = ([old], "two")
+            with pytest.raises(shift_sms.QuoSendError):
+                shift_sms.quo_says_opted_out("+17755550101")
 
     @override_settings(**LIVE)
     def test_staff_hear_when_a_text_is_given_up_on(self, caplog):

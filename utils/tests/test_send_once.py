@@ -11,6 +11,7 @@ import pytest
 import requests
 from resend.exceptions import ResendError
 
+from tenants.tests.base import BaseGraphQLTestCase
 from utils import send_once as once
 from utils.abuse.models import AuditLogEntry
 from utils.mailer import Envelope, Mailer, _send_with_retry, may_have_gone_out, same_message
@@ -159,6 +160,7 @@ def test_staff_hear_that_an_earlier_try_was_taken(caplog):
         once.send_once(KIND, "k", _Report("two").send_now)
     [record] = [r for r in caplog.records if r.levelname == "ERROR"]
     assert "Check in Resend" in record.getMessage()
+    assert f"{KIND} k, brand None" in record.getMessage()
     assert "shopper-test" not in record.getMessage()
 
 
@@ -205,6 +207,63 @@ def test_after_a_day_an_unsure_message_ends_with_an_error(caplog, reminder):
         with _at(24 * 60 + 10):
             assert once.claim(KIND, "k") is None
         assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+
+def test_a_report_that_was_given_up_on_keeps_failing_and_names_the_brand():
+    """Otherwise a second start of the job answers "all fine" without sending."""
+    brand = BaseGraphQLTestCase().create_tenant(name="Sample Brand")
+    with mail_service() as mail:
+        mail.down = True
+        with _at(0), pytest.raises(ResendError):
+            once.send_once(KIND, "k", _Report().send_now, tenant_id=brand.pk)
+        mail.down = False
+        for minutes in (0, 1, 600):
+            with _at(24 * 60 + minutes), pytest.raises(once.NobodyKnows, match="Sample Brand"):
+                once.send_once(KIND, "k", _Report().send_now, tenant_id=brand.pk)
+            assert not once.already_sent(KIND, "k", tenant_id=brand.pk)
+        assert mail.inbox == []
+        # A person can still ask for it, and then it is done.
+        send = _Report().send_now
+        assert once.send_once(KIND, "k", send, tenant_id=brand.pk, again=True) == once.SENT
+        assert once.send_once(KIND, "k", send, tenant_id=brand.pk) == once.ALREADY_SENT
+
+
+def _reminder(text: str) -> None:
+    with once.until_answered(KIND, "1"):
+        _Report(text).send_now()
+
+
+def test_a_reminder_with_the_same_words_arrives_once_and_with_other_words_again():
+    with mail_service() as mail:
+        mail.down = mail.takes_it = True
+        for text in ("at 10", "at 10", "at 8"):
+            with pytest.raises(ResendError):
+                _reminder(text)
+        mail.down = False
+        _reminder("at 8")
+        assert [m["html"] for m in mail.inbox] == ["at 10", "at 8"]
+        # Moved back: whoever reads "at 8" last has to hear.
+        _reminder("at 10")
+        _reminder("at 10")
+        assert [m["html"] for m in mail.inbox][2:] == ["at 10", "at 10"]
+    # Nothing is open any more, and nobody's address was kept.
+    [entry] = AuditLogEntry.objects.filter(kind=KIND)
+    assert entry.success and entry.params["keys"] == {}
+
+
+def test_a_clear_no_leaves_the_earlier_try_open():
+    with mail_service() as mail:
+        mail.down = mail.takes_it = True
+        with pytest.raises(ResendError):
+            _reminder("at 10")
+        mail.down, mail.refuses = False, True
+        with pytest.raises(ResendError):
+            _reminder("at 8")
+        mail.refuses = False
+        with once.until_answered(KIND, "1"):
+            pass  # a practice run
+        _reminder("at 10")
+        assert len(mail.inbox) == 1
 
 
 def test_one_email_about_other_people_is_another_email():

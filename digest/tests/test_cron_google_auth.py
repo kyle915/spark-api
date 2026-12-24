@@ -151,6 +151,7 @@ TICK_STEPS = {
     "shift-sms",
     "send-event-confirmations",
     "noshow-cascade",
+    "no-show-alerts",
     "clock-links",
 }
 TICK = "/internal/cron/shift-ops-tick?dry_run=false"

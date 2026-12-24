@@ -24,12 +24,12 @@ from jobs.notification_rules import (
     _to_utc_aware,
 )
 from utils.db import write_through_a_drop
-from utils.mailer import same_message
 from utils.onesignal import (
     OneSignalError,
     one_signal_client,
     onesignal_delivered,
 )
+from utils.send_once import until_answered
 
 logger = logging.getLogger(__name__)
 
@@ -723,12 +723,9 @@ def _send_ambassador_job_exact_reminder(
     if not _claim_reminder(ambassador_job, reminder_field):
         return 0
     try:
-        # A try without an answer may have arrived. The next one is the same
-        # message to the mail service, so nobody gets it twice.
-        with same_message(
-            f"job-reminder:{ambassador_job.pk}:{reminder_field}:"
-            f"{current_trigger_at_utc.isoformat()}"
-        ):
+        # A try without an answer may have arrived. The same words again are the
+        # same message to the mail service, so nobody gets it twice.
+        with until_answered("job_reminder_email", f"{ambassador_job.pk}:{reminder_field}"):
             delivered = mailer.send_now()
     except Exception:  # noqa: BLE001 — a failed try is retried, not fatal
         logger.warning(

@@ -56,7 +56,8 @@ from tenants.capabilities import (
     tenant_prefers_legacy_confirmation_products,
 )
 from tenants.models import Tenant
-from utils.mailer import Envelope, Mailer, may_have_gone_out, same_message
+from utils.mailer import Envelope, Mailer, may_have_gone_out
+from utils.send_once import until_answered
 from utils.stored_links import BRAND_HELP_FOLDERS, healed_link
 
 logger = logging.getLogger(__name__)
@@ -810,7 +811,8 @@ def send_confirmation_stage(
     A send that fails leaves ``sent_at`` NULL with the error recorded, so a
     later sweep retries it until ``MAX_ATTEMPTS`` rather than dropping it. That
     includes a reminder that may have gone out all the same: the mail service
-    knows it for the same email, so it arrives once. No sweep retries the booked
+    knows the same words for the same email, so it arrives once, and a shift that
+    was corrected in between is a new email. No sweep retries the booked
     email, so there it counts as sent, with a note in ``last_error``, and staff
     are told to check.
     """
@@ -846,9 +848,7 @@ def send_confirmation_stage(
     try:
         # send_now, not send(): there is no Redis/RQ on Cloud Run, so the queue
         # path would fall back to inline anyway — this just says so plainly.
-        with same_message(
-            f"event-confirmation:{row.pk}:{confirmation.starts_at.isoformat()}"
-        ):
+        with until_answered("event_confirmation_email", str(row.pk)):
             accepted = mailer_class(confirmation, stage).send_now()
     except Exception as exc:  # noqa: BLE001 — recorded, retried on a later sweep
         # An error in the log is what staff are emailed about (utils.error_monitor).

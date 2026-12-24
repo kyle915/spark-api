@@ -10,16 +10,21 @@ If the message did not go out, the row is marked ``success=False`` and the next
 run sends it. The same goes when nobody can tell (the mail service was given the
 message and never answered), but then the next run sends it as the same message
 (``utils.mailer.same_message``), so it cannot arrive twice. The mail service
-remembers that for a day. After that the message is left alone and an error is
-logged, which staff get by email.
+remembers that for a day. After that the message is left alone, the job fails and
+an error is logged, which staff get by email.
+
+A report is the same message whatever it says by then. A reminder (``sending``,
+``until_answered``) is the same one only while its words are the same: when the
+shift moved or the store was corrected in between, the person gets the new words.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import logging
+from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -29,7 +34,7 @@ from django.utils import timezone
 from events.live_board import OPS_TZ
 from utils.abuse.models import AuditLogEntry
 from utils.db import write_through_a_drop
-from utils.mailer import SAME_MESSAGE_FOR, may_have_gone_out, same_message
+from utils.mailer import SAME_MESSAGE_FOR, OpenTries, may_have_gone_out, same_message
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +62,13 @@ class NotAccepted(Exception):
     """The mail service answered, and did not take the message."""
 
 
+class NobodyKnows(Exception):
+    """The message may have arrived, too long ago to send it again safely."""
+
+
+_NOBODY_KNOWS = "Nobody knows whether it arrived."
+
+
 def ops_day(now: datetime | None = None) -> date:
     """Today where we work. A run after midnight UTC is still today here."""
     return (now or timezone.now()).astimezone(ZoneInfo(OPS_TZ)).date()
@@ -76,7 +88,9 @@ def entries_for(kind: str, key: str, tenant_id: int | None):
 
 
 def already_sent(kind: str, key: str, *, tenant_id: int | None = None) -> bool:
-    return entries_for(kind, key, tenant_id).filter(success=True).exists()
+    """False for one that was given up because nobody knows: ``send_once`` says so."""
+    sent = entries_for(kind, key, tenant_id).filter(success=True)
+    return sent.exclude(detail=_NOBODY_KNOWS).exists()
 
 
 def claim(
@@ -133,7 +147,9 @@ def claim(
                 params = last.params
             too_late = since is not None and "unsure_since" not in params
             if too_late and not repeat_after_a_day:
-                AuditLogEntry.objects.filter(pk=last.pk).update(success=True)
+                AuditLogEntry.objects.filter(pk=last.pk).update(
+                    success=True, detail=_NOBODY_KNOWS
+                )
                 last = None
         if last is not None:
             last.params = {**params, "tries": tries_used(last) + 1}
@@ -148,9 +164,16 @@ def claim(
             " it again without a second copy: %s %s, brand %s.",
             kind,
             key,
-            tenant_id,
+            _brand(tenant_id),
         )
     return last
+
+
+def _brand(tenant_id: int | None) -> str:
+    from tenants.models import Tenant
+
+    name = Tenant.objects.filter(pk=tenant_id).values_list("name", flat=True).first()
+    return f"{name} ({tenant_id})" if name else str(tenant_id)
 
 
 def will_be_tried_again(
@@ -176,9 +199,45 @@ def _unsure_since(entry: AuditLogEntry) -> datetime | None:
     return datetime.fromisoformat(since) if since else None
 
 
-def sending(entry: AuditLogEntry) -> AbstractContextManager[None]:
-    """Send this entry's email in here: see ``utils.mailer.same_message``."""
-    return same_message(f"{entry.kind}:{entry.params['message']}")
+def _open_tries(*entries: AuditLogEntry) -> OpenTries:
+    return OpenTries(
+        {words: key for e in entries for words, key in (e.params.get("keys") or {}).items()}
+    )
+
+
+@contextmanager
+def sending(*entries: AuditLogEntry) -> Iterator[None]:
+    """Send the one email about these entries in here. After an unclear answer
+    (``not_sure``) the same words are the same email, and other words a new one."""
+    tries = _open_tries(*entries)
+    try:
+        with same_message(tries):
+            yield
+    finally:
+        for entry in entries:
+            entry.params = {**entry.params, "keys": tries.keys}
+
+
+@contextmanager
+def until_answered(kind: str, key: str) -> Iterator[None]:
+    """``sending`` for a job that keeps its own record of what it sent. Only an
+    email without a clear answer is written down here, until it gets one."""
+    now = timezone.now()
+    entry = entries_for(kind, key, None).filter(success=False).first()
+    since = _unsure_since(entry) if entry is not None else None
+    if entry is None or since is None or now - since >= SAME_MESSAGE_FOR:
+        entry = AuditLogEntry(kind=kind, operation=key, params={})
+    tries = _open_tries(entry)
+    before = tries.keys
+    try:
+        with same_message(tries):
+            yield
+    finally:
+        if tries.keys != before:
+            entry.success = not tries.keys
+            entry.params = {"unsure_since": now.isoformat(), "keys": tries.keys}
+            entry.detail = "No clear answer: it may have gone out." if tries.keys else ""
+            write_through_a_drop(entry.save)
 
 
 def release(entry: AuditLogEntry, why: str = "") -> None:
@@ -190,7 +249,7 @@ def release(entry: AuditLogEntry, why: str = "") -> None:
     )
 
 
-def not_sure(entry: AuditLogEntry, **about: str) -> None:
+def not_sure(entry: AuditLogEntry, **about: Any) -> None:
     """The message may have gone out: let the next run send it as the same one.
 
     ``about`` is what that run has to know. A text needs its words and the time:
@@ -217,31 +276,43 @@ def send_once(
     """Call ``send`` (a mailer's ``send_now``) unless this message has gone out.
 
     Returns ``SENT``, ``ALREADY_SENT`` or ``NOBODY`` (no one to send it to, so
-    nothing is written down). Raises when it was not sent, or might not be.
+    nothing is written down). Raises when it was not sent, or might not be, also
+    when that was an earlier run and it is too late to try again.
     """
     entry = claim(kind, key, tenant_id=tenant_id, again=again)
     if entry is None:
+        if entries_for(kind, key, tenant_id).filter(detail=_NOBODY_KNOWS).exists():
+            raise NobodyKnows(f"{kind} {key}, brand {_brand(tenant_id)}: {_NOBODY_KNOWS}")
         return ALREADY_SENT
     return send_claimed([entry], send)
 
 
 def send_claimed(
-    entries: list[AuditLogEntry], send: Callable[[], bool | None]
+    entries: list[AuditLogEntry],
+    send: Callable[[], bool | None],
+    *,
+    follow_words: bool = False,
 ) -> str:
-    """The second half of ``send_once``, for one message about several things."""
+    """The second half of ``send_once``, for one message about several things.
+
+    With ``follow_words`` other words are another message (see ``sending``).
+    """
 
     def release_all(why: str) -> None:
         for entry in entries:
             release(entry, why)
 
     first = entries[0]
-    if any(e.params["message"] != first.params["message"] for e in entries):
+    if not follow_words and any(
+        e.params["message"] != first.params["message"] for e in entries
+    ):
         # Not the same people or shifts as last time, so it is another message.
         message = uuid4().hex
         for entry in entries:
             entry.params = {"tries": tries_used(entry), "message": message}
+    name = f"{first.kind} {first.operation}, brand {first.tenant_id}, {first.params['message']}"
     try:
-        with sending(first):
+        with sending(*entries) if follow_words else same_message(name):
             accepted = send()
     except Exception as exc:
         if may_have_gone_out(exc):

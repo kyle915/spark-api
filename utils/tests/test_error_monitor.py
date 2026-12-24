@@ -11,6 +11,7 @@ from django.core.management.base import CommandError
 from django.db.models import F
 from django.http import JsonResponse
 from django.test import Client, override_settings
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from graphql import GraphQLError as CoreGraphQLError
 
@@ -18,6 +19,7 @@ from digest.models import BackendErrorEvent
 from digest.urls import _heartbeat
 from utils.db import run_offthread
 from utils.error_monitor import report_backend_error
+from utils.tests.mail_service import mail_service
 
 
 @pytest.mark.django_db(transaction=True)
@@ -42,6 +44,24 @@ class TestErrorMonitor:
             report_backend_error(signature="X:y", message="m2")
         assert send.call_count == 1  # second within the hour is throttled
         assert BackendErrorEvent.objects.get(signature="X:y").count == 2
+
+    def test_an_alert_without_an_answer_arrives_once_a_day(self, settings):
+        settings.BACKEND_ERROR_ALERTS_ENABLED = True
+        settings.BACKEND_ERROR_ALERT_EMAILS = ["ops@shopper-test.co"]
+        day = timedelta(days=1)
+
+        def happens(times):
+            for n in range(times):
+                report_backend_error(signature="job:x", message=f"no {n}", notice_every=day)
+            return len(mail.inbox)
+
+        with mail_service() as mail:
+            mail.down = mail.takes_it = True
+            assert happens(5) == 1
+            mail.down = False
+            assert happens(5) == 1
+            BackendErrorEvent.objects.update(last_alerted_at=timezone.now() - day)
+            assert happens(5) == 2
 
     def test_alerts_disabled_still_records(self, settings):
         settings.BACKEND_ERROR_ALERTS_ENABLED = False

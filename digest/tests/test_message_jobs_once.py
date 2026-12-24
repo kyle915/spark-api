@@ -131,7 +131,7 @@ def test_a_step_that_stood_down_is_not_recorded_as_a_run(other_server):
         (0, set()),
         # The offers may take four minutes, so they need the most time.
         (5, {"send-open-shift-alerts"}),
-        (8.5, {"send-open-shift-alerts", "clock-links"}),
+        (8.5, {"send-open-shift-alerts", "no-show-alerts", "clock-links"}),
     ],
 )
 def test_the_shift_tick_starts_no_step_it_has_no_time_for(
@@ -174,6 +174,7 @@ def test_the_shift_tick_says_how_many_messages_each_step_sent(settings):
         "send_ambassador_job_reminders": "  Casey B: sent\ndone. total_sent=3",
         "send_open_shift_alerts": "open-shift alerts: alerted 12 BA(s) across 1 open shift(s)",
         "send_shift_sms": "shift sms: sent 2, failed 1 (1 will retry)",
+        "send_no_show_alerts": "flagged 1 row(s) as possible no-shows.",
         "clock_links": "sync: 4 rows",
     }
 
@@ -202,6 +203,7 @@ def test_the_shift_tick_says_how_many_messages_each_step_sent(settings):
         "shift_sms": 2,
         "send_event_confirmations": None,
         "noshow_cascade": 6,
+        "no_show_alerts": 0,
         "clock_links": 0,
     }
     assert "casey" not in response.content.decode().lower()

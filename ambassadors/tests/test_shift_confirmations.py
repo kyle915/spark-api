@@ -311,6 +311,37 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         ae.refresh_from_db()
         assert ae.confirmation_requested_at is not None
 
+    def test_a_shift_that_moved_and_moved_back_ends_with_the_right_time(self):
+        PushDevice.objects.all().delete()
+        self.ba_user.email = "moved@shopper-test.co"
+        self.ba_user.save(update_fields=["email"])
+        ae = self._shift_starting_in(20)
+        start = ae.event.start_time
+        with mail_service() as mail_box:
+            for hours in (0, -2, 0):
+                type(ae.event).objects.filter(pk=ae.event.pk).update(
+                    start_time=start + timedelta(hours=hours)
+                )
+                AmbassadorEvent.objects.filter(id=ae.id).update(
+                    confirmation_requested_at=None
+                )
+                self._run()
+        first, moved, last = [m["html"] for m in mail_box.inbox]
+        assert first == last != moved
+
+    def test_an_address_corrected_between_two_tries_reaches_the_person(self):
+        PushDevice.objects.all().delete()
+        self.ba_user.email = "corrected@shopper-test.co"
+        self.ba_user.save(update_fields=["email"])
+        ae = self._shift_starting_in(20)
+        with mail_service() as mail_box:
+            mail_box.down = mail_box.takes_it = True
+            self._run()
+            type(ae.event).objects.filter(pk=ae.event.pk).update(name="Corrected Store")
+            mail_box.down = False
+            self._run()
+        assert ["Corrected Store" in m["html"] for m in mail_box.inbox] == [False, True]
+
     @pytest.mark.parametrize("took_it", [True, False])
     def test_a_text_without_an_answer_is_looked_up_before_it_goes_again(
         self, monkeypatch, took_it

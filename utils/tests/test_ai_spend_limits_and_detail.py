@@ -653,7 +653,7 @@ def outbox(settings):
     settings.OPENAI_DAILY_SPEND_CAP_USD = 10.0
     sent: list[tuple[str, str]] = []
 
-    def email(subject, body):
+    def email(subject, body, message=""):
         sent.append((subject, body))
         return True
 

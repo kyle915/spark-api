@@ -117,8 +117,9 @@ def report_backend_error(
             return
         if notice_every is None:
             _send_alert(row)
-        elif _send_notice(row) is False:
-            # Not accepted: give the slot back, or a day would pass unheard.
+        elif _send_notice(row, f"alert {row.signature}, after {previous}") is False:
+            # Not accepted: give the slot back, or a day would pass unheard. When
+            # nobody knows, the next one is the same email to the mail service.
             BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
                 last_alerted_at=previous
             )
@@ -147,7 +148,7 @@ def _send_alert(row) -> None:
     _email_staff(f"[Spark alert] {row.signature} (×{row.count})", body)
 
 
-def _send_notice(row) -> bool | None:
+def _send_notice(row, message: str) -> bool | None:
     """Email a :func:`report_backend_error` notice. False when not accepted."""
     import html as _html
 
@@ -158,10 +159,11 @@ def _send_notice(row) -> bool | None:
     <p style="margin:0 0 12px">{_html.escape(row.message[:2000])}</p>
     <p style="color:#666">Spark sends this at most once a day.</p>
     """,
+        message,
     )
 
 
-def _email_staff(subject: str, body: str) -> bool | None:
+def _email_staff(subject: str, body: str, message: str = "") -> bool | None:
     from django.conf import settings
 
     from utils.mailer import Envelope, Mailer, same_message
@@ -175,8 +177,8 @@ def _email_staff(subject: str, body: str) -> bool | None:
             return Envelope(subject=subject, html=body, to_emails=recipients)
 
     # An error can be reported while another message is being sent. The alert is
-    # not that message.
-    with same_message(""):
+    # not that message. ``message`` names an alert that may be sent again.
+    with same_message(message):
         return _AlertMailer().send()
 
 

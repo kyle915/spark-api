@@ -60,7 +60,7 @@ DEFAULT_RADIUS_MILES = 30.0
 DEFAULT_MAX_PER_SHIFT = 200
 # A shift that starts this soon is offered at any hour.
 URGENT = timedelta(hours=3)
-# Five more steps share the ten-minute job with this one (ShiftOpsTickView).
+# Six more steps share the ten-minute job with this one (ShiftOpsTickView).
 MAX_SECONDS = 240
 
 

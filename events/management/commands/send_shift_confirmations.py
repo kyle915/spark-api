@@ -146,8 +146,9 @@ class Command(BaseCommand):
         from staffing.cascade import _email_configured
         from staffing.rescue import mint_shift_confirm_token, shift_confirm_url
         from utils.db import write_through_a_drop
-        from utils.mailer import is_placeholder_recipient_email, same_message
+        from utils.mailer import is_placeholder_recipient_email
         from utils.mobile_app import mobile_app_enabled
+        from utils.send_once import until_answered
 
         lead_hours = max(1, int(opts["lead_hours"]))
         alert_hours = max(1, int(opts["alert_hours"]))
@@ -335,7 +336,7 @@ class Command(BaseCommand):
             # 3) Email channel with 1-tap Confirm Shift & Need to Release links
             if can_email:
                 try:
-                    with same_message(f"shift-confirm:{r.id}:{r.event.start_time}"):
+                    with until_answered("shift_confirm_email", str(r.id)):
                         sent = self._send_confirmation_email(
                             r,
                             to_email=email,
@@ -409,8 +410,7 @@ class Command(BaseCommand):
             ]
         alerted = 0
         if at_risk:
-            shifts = ",".join(f"{r.id}@{r.event.start_time}" for r in at_risk)
-            with same_message(f"unconfirmed-shifts:{shifts}"):
+            with until_answered("unconfirmed_shifts_email", "staff"):
                 told = self._send_alert(at_risk, dry=dry)
             if told:
                 alerted = len(at_risk)

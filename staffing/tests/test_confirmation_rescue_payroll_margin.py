@@ -456,6 +456,7 @@ def test_confirm_shift_token_and_public_view_get_post_idempotent_and_release():
     assert ae.is_approved is True
 
 
+@pytest.mark.django_db
 def test_send_shift_confirmations_reaches_web_sms_and_email_bas_without_push_device():
     """Web/SMS BAs with NO PushDevice get SMS + email with 1-tap confirm link
     and have confirmation_requested_at stamped."""

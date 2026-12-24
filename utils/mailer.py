@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import datetime
 import hashlib
+import json
 import logging
 import mimetypes
 import re
@@ -433,33 +434,78 @@ def may_have_gone_out(exc: BaseException) -> bool:
 # one under the same key cannot become a second copy.
 SAME_MESSAGE_FOR = datetime.timedelta(hours=23)
 
+
+class OpenTries:
+    """The try of one message that got no clear answer.
+
+    ``keys`` holds the key it had at Resend, by the words of the email. The same
+    words again are the same email, so it arrives once. Other words are news (the
+    shift moved, somebody corrected the store), so they go out, and so do the
+    first words when the shift moves back after that. An email that has to arrive
+    once whatever it says needs a name instead (``same_message``).
+    """
+
+    def __init__(self, keys: dict[str, str] | None = None) -> None:
+        self.keys = dict(keys or {})
+
+
 # What ``same_message`` was given: the message now being sent.
-_message_key: ContextVar[str] = ContextVar("mail_message_key", default="")
+_message: ContextVar[str | OpenTries] = ContextVar("mail_message", default="")
 
 
 @contextmanager
-def same_message(key: str) -> Iterator[None]:
+def same_message(message: str | OpenTries) -> Iterator[None]:
     """An email sent in here is this one message, whichever run sends it.
 
     A later run may then send it again when nobody knows whether the first one
-    arrived: within ``SAME_MESSAGE_FOR`` Resend does not deliver it twice.
+    arrived: within ``SAME_MESSAGE_FOR`` Resend does not deliver it twice. A
+    string names the message, and is what staff read when something is wrong
+    with it, so it holds no name or address of a person.
     """
-    token = _message_key.set(key)
+    token = _message.set(message)
     try:
         yield
     finally:
-        _message_key.reset(token)
+        _message.reset(token)
 
 
-def _idempotency_key(params, kind: str) -> str:
-    key = _message_key.get()
-    if not key:
+def _idempotency_key(params, kind: str, message: str) -> str:
+    if not message:
         return f"spark-{uuid.uuid4()}"
     to = ",".join(sorted(address.lower() for address in params.get("to") or []))
-    return "spark-" + hashlib.sha256(f"{key}|{kind}|{to}".encode()).hexdigest()
+    return "spark-" + hashlib.sha256(f"{message}|{kind}|{to}".encode()).hexdigest()
+
+
+def _words(params, kind: str) -> str:
+    """The same for two emails that say the same to the same people."""
+    whole = json.dumps([kind, params], sort_keys=True, default=str)
+    return hashlib.sha256(whole.encode()).hexdigest()
+
+
+def _send_id(result) -> str | None:
+    return result.get("id") if isinstance(result, dict) else getattr(result, "id", None)
 
 
 def _send_with_retry(params, kind: str = ""):
+    """Send through Resend as the message ``same_message`` was given."""
+    message = _message.get()
+    if isinstance(message, str):
+        return _hand_over(params, kind, _idempotency_key(params, kind, message), message)
+    words = _words(params, kind)
+    key = message.keys.get(words) or _idempotency_key(params, kind, "")
+    try:
+        result = _hand_over(params, kind, key, "")
+    except Exception as exc:
+        # A clear no says nothing about an earlier try, so that one stays open.
+        if may_have_gone_out(exc):
+            message.keys = {words: key}
+        raise
+    if _send_id(result):
+        message.keys = {}
+    return result
+
+
+def _hand_over(params, kind: str, key: str, message: str):
     """Send through Resend, trying again when it cannot be reached.
 
     A read timeout does not say whether Resend took the message, so every
@@ -467,21 +513,22 @@ def _send_with_retry(params, kind: str = ""):
     accept returns the first send instead of emailing the person twice.
     Rejections (bad key, invalid address) are not retried.
     """
-    options = {"idempotency_key": _idempotency_key(params, kind)}
+    options = {"idempotency_key": key}
     unsure = False
     for wait in (*_RESEND_RETRY_WAITS, None):
         try:
             return resend.Emails.send(params, options)
         except Exception as exc:
             reason = getattr(exc, "error_type", None)
-            if reason == "invalid_idempotent_request" and _message_key.get():
+            if reason == "invalid_idempotent_request" and message:
                 # Resend has this message from an earlier try, with other words
                 # in it (a time, a link). Staff get this one by email.
                 logger.error(
-                    "Resend already had this email (%s) from an earlier try that got "
-                    "no answer, so it was not sent again. Check in Resend that the "
+                    "Resend already had this email (%s: %s) from an earlier try that "
+                    "got no answer, so it was not sent again. Check in Resend that the "
                     "first one arrived.",
                     kind,
+                    message,
                 )
                 return {"id": "sent-by-an-earlier-try"}
             # One try without an answer is enough, whatever the last one says.
@@ -552,10 +599,7 @@ class ResendMailDriver(MailDriver):
         # best-effort side effects of a mutation that already committed,
         # and failing the whole request over a lost email is worse than
         # the lost email.
-        send_id = (
-            result.get("id") if isinstance(result, dict)
-            else getattr(result, "id", None)
-        )
+        send_id = _send_id(result)
         if not send_id:
             logger.error(
                 "Resend send FAILED (no id in response) kind=%s to_domains=%s result=%s",

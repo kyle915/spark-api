@@ -358,6 +358,23 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
             call_command("send_client_weekly_digest")
         assert mail.to() == self.enabled_tenant.recap_recipient_emails.split(", ")
 
+    def test_a_digest_nobody_knows_about_fails_every_start_of_that_week(self, caplog):
+        """After a day it is not sent again, so the job must not look fine."""
+        with (
+            mock.patch.object(cmd_mod.timezone, "now", return_value=_FAKE_NOW) as now,
+            mail_service() as mail,
+        ):
+            mail.down = True
+            with pytest.raises(CommandError):
+                call_command("send_client_weekly_digest")
+            mail.down, now.return_value = False, _ahead(1)
+            for _ in range(2):
+                caplog.clear()
+                with pytest.raises(CommandError, match=str(self.enabled_tenant.id)):
+                    call_command("send_client_weekly_digest")
+                assert "Girl Beer" in caplog.text
+        assert mail.inbox == []
+
     def test_one_address_on_request_always_gets_its_copy(self):
         one = ("--only-email=ops@girlbeer.com", f"--tenant={self.enabled_tenant.id}")
         assert self._run(*one) == ["Girl Beer"]

@@ -694,7 +694,7 @@ GOOGLE_JOBS: dict[str, GooglePlan] = {
     # The second run writes only what the first did not reach.
     "monthly-client-drafts": GooglePlan("writing", "10,40 15 1 * *", 900),
     "brand-insights": GooglePlan("writing", "50 14 * * *", 900),
-    # Six steps in one request, so nearly the whole ten minutes. It starts no
+    # Seven steps in one request, so nearly the whole ten minutes. It starts no
     # step it has no time for (TICK_LAST_START_SECONDS in digest/cron_views.py).
     "shift-ops-tick": GooglePlan("shifts", "1-59/10 * * * *", 540),
     "shift-confirmations": GooglePlan("shifts", "6 * * * *", 300, retries=1),
