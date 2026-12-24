@@ -123,7 +123,8 @@ class TestLimiter:
             tomorrow = [limiter.hit("t:held", 1, 60).count, _hit_many_cache([("t:held", 1, 60)])]
         assert tomorrow == [1, None]
         assert limiter.hit("t:held", 1, 60).count == 2
-        assert _hit_many_cache([("t:held", 1, 60)]).allowed is False
+        second = _hit_many_cache([("t:held", 1, 60)])
+        assert second is not None and not second.allowed
         # A test can still choose the time itself.
         assert limiter.hit("t:held", 1, 60, now=real() + 86_400).count == 1
 

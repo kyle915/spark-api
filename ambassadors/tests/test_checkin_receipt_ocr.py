@@ -430,10 +430,11 @@ class TestCheckinReceiptOcr(AmbassadorsGraphQLTestCase):
         self.event.name = "Sprouts Farmers Market #412 (4006 S Lamar Blvd)"
         self.event.address = "1 Next Door Ln, Austin, TX 78704"
         self.event.save(update_fields=["name", "address"])
-        found = dict(merchant="Sprouts Farmers Market", store_number="999")
-        self._mock_vision(monkeypatch, _vision_receipt(**found, address="4006 South Lamar Boulevard"))
+        same = _vision_receipt(store_number="999", address="4006 South Lamar Boulevard")
+        self._mock_vision(monkeypatch, same)
         assert self._post().json()["advisories"] == []
-        self._mock_vision(monkeypatch, _vision_receipt(**found, address="4007 South Lamar Boulevard"))
+        other = _vision_receipt(store_number="999", address="4007 South Lamar Boulevard")
+        self._mock_vision(monkeypatch, other)
         again = self._post(image_b64=_jpeg_b64(120)).json()
         assert [a["kind"] for a in again["advisories"]] == ["store_mismatch"]
 

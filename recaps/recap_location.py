@@ -825,7 +825,7 @@ def street_in_text(address: str | None, *texts: str | None) -> bool:
     than ``same_street_address``: check the state and the chain as well."""
     if street_key(address) is None:
         return False
-    route = _route_number(address)
+    route = _route_number(address or "")
     for text in texts:
         for part in re.split(r"[()·]", text or ""):
             for start in _HOUSE_NUMBER_RE.finditer(part):
@@ -846,7 +846,7 @@ def printed_state(state_code: str | None, address: str | None) -> str:
     the street. The "CT" of "1227 ROCKBRIDGE CT" is not Connecticut."""
     if state_code or not re.search(r",|\s\d{5}\b", address or ""):
         return state_code or ""
-    return parse_address_geo(address).state_code
+    return parse_address_geo(address).state_code or ""
 
 
 def is_house_number(number: str, text: str | None, address: str | None) -> bool:
@@ -870,6 +870,12 @@ _TOWN_LONG = {"st": "saint", "ft": "fort", "mt": "mount"}
 _TOWN_SHORT = {long: short for short, long in _TOWN_LONG.items()}
 _COMPASS_LONG = {"n": "north", "s": "south", "e": "east", "w": "west"}
 _COMPASS_SHORT = {long: short for short, long in _COMPASS_LONG.items()}
+# As printed, all long and all short: the first word can be a direction.
+_TOWN_SPELLINGS: tuple[tuple[dict[str, str], dict[str, str]], ...] = (
+    ({}, {}),
+    (_TOWN_LONG, _COMPASS_LONG),
+    (_TOWN_SHORT, _COMPASS_SHORT),
+)
 
 
 def town_name(city: str | None) -> str:
@@ -886,7 +892,7 @@ def town_keys(city: str | None) -> frozenset[str]:
     first, rest = words[0], words[1:]
     return frozenset(
         "".join(spelling.get(w, w) for w in [compass.get(first, first), *rest])
-        for spelling, compass in (({}, {}), (_TOWN_LONG, _COMPASS_LONG), (_TOWN_SHORT, _COMPASS_SHORT))
+        for spelling, compass in _TOWN_SPELLINGS
     )
 
 
