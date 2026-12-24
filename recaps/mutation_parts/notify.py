@@ -9,6 +9,7 @@ from typing import Any
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 
 from events.distributor_scope import distributor_logins, hears_about_brand
@@ -455,18 +456,21 @@ def _send_recap_ready(
 
     # No address in here: staff read this name when something is wrong.
     person = hashlib.sha256(email.strip().lower().encode()).hexdigest()[:16]
-    entry = claim(
-        RECAP_READY,
-        f"{type(recap).__name__}:{recap.pk}:{person}",
-        tenant_id=getattr(recap_tenant(recap), "id", None),
-        again=again,
-    )
-    if entry is None:
-        # Sent before. Or nobody knows, for a day: then staff were told just now.
-        return True
-    row_pk, before = entry.pk, dict(entry.params)
-    # Not known until there is an answer, also when this run is cut off here.
-    not_sure(entry)
+    tenant_id = getattr(recap_tenant(recap), "id", None)
+    # Together, so that nobody ever reads "sent" before there is an answer: not a
+    # second run, and not a later one when this run is cut off.
+    with transaction.atomic():
+        entry = claim(
+            RECAP_READY,
+            f"{type(recap).__name__}:{recap.pk}:{person}",
+            tenant_id=tenant_id,
+            again=again,
+        )
+        if entry is None:
+            # Sent before. Or nobody knows, for a day: then staff were told just now.
+            return True
+        row_pk, before = entry.pk, dict(entry.params)
+        not_sure(entry)
 
     def write_down(success: bool, params: dict, why: str = "") -> None:
         row = AuditLogEntry.objects.filter(pk=row_pk)
@@ -487,6 +491,11 @@ def _send_recap_ready(
         write_down(False, before, type(exc).__name__)
         if _is_placeholder_resend_rejection(exc):
             # Such an address never takes mail.
+            logger.warning(
+                "Recap-approved email of recap=%s: the mail service calls an address"
+                " a placeholder, so it is not tried again",
+                recap.pk,
+            )
             return None
         raise
     if accepted:

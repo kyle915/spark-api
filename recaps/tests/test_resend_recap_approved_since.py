@@ -3,7 +3,7 @@
 import io
 import threading
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -23,11 +23,13 @@ from recaps.mutation_parts.notify import (
     RECAP_READY,
     _kick_recap_approved_notify,
     _notify_recap_approved_to_rmm_or_clients,
+    _send_recap_ready,
     _thread_recap_approved_notify,
     recaps_whose_email_is_missing,
 )
 from utils.abuse.models import AuditLogEntry
 from utils.mailer import SAME_MESSAGE_FOR
+from utils.tests.db_drop import end_this_connection
 from utils.tests.mail_service import mail_service
 
 
@@ -880,3 +882,61 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
             f"legacy recap={recaps['refused'].pk}",
             f"custom recap={recaps['refused too'].pk}",
         ]
+
+    def test_a_run_that_is_cut_off_before_it_sends_leaves_nobody_out(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Early")
+        with mail_service() as mail:
+            with (
+                patch("utils.send_once.not_sure", side_effect=SystemExit),
+                pytest.raises(SystemExit),
+            ):
+                self._hand_over(recap)
+            assert mail.asked == []
+            assert self._hand_over(recap) is True
+            assert sorted(mail.to()) == ["a@client.com", "b@client.com"]
+
+    def _send_to(self, recap, send, email="a@client.com"):
+        return _send_recap_ready(MagicMock(send_now=send), recap, email)
+
+    def _not_sent_again(self, recap, email="a@client.com"):
+        again = MagicMock()
+        assert self._send_to(recap, again, email) is True
+        again.assert_not_called()
+
+    def test_a_refusal_does_not_hide_that_another_run_sent_it(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Two runs")
+
+        def another_run_is_faster():
+            assert self._send_to(recap, lambda: True) is True
+            return False
+
+        assert self._send_to(recap, another_run_is_faster) is False
+        self._not_sent_again(recap)
+
+    def test_the_same_address_in_other_letters_is_the_same_person(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Letters")
+        assert self._send_to(recap, lambda: True, "A@Client.com") is True
+        self._not_sent_again(recap, " a@client.com ")
+
+    def test_what_happened_is_written_down_when_the_database_drops_meanwhile(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Drop")
+
+        def answers(accepted):
+            end_this_connection()
+            return accepted
+
+        assert self._send_to(recap, lambda: answers(False)) is False
+        refused = AuditLogEntry.objects.get(kind=RECAP_READY)
+        assert (refused.success, refused.detail) == (False, "Not accepted.")
+        assert self._send_to(recap, lambda: answers(True)) is True
+        self._not_sent_again(recap)
+
+    def test_a_placeholder_address_is_not_tried_again_but_leaves_a_line(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Example")
+        with patch("recaps.mutation_parts.notify.logger") as log:
+            outcome = self._send_to(
+                recap, MagicMock(side_effect=ValueError("use another domain than example.com"))
+            )
+        assert outcome is None
+        assert "placeholder" in log.warning.call_args.args[0]
+        assert "client.com" not in str(log.warning.call_args)

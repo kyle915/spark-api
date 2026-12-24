@@ -246,9 +246,12 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": True})
 
     try:
-        # Put away since it was queued: no email, so no PDF either.
-        if not html_only and not put_away(recap):
-            # A photo may have been taken off since the first try.
+        # Put away since it was queued, or everybody has it by now: no email, so
+        # no PDF either.
+        told = getattr(recap, "client_notified_at", None)
+        if not html_only and not told and not put_away(recap):
+            # A photo may have been taken off since the first try. If the new PDF
+            # cannot be made, the email goes without one and not with the old one.
             await _ensure_recap_pdf_for_notify(recap, **({"force": True} if tries else {}))
         outcome = await _notify_recap_approved_to_rmm_or_clients(recap, html_only=html_only)
     except Exception:  # noqa: BLE001 — best-effort; never trigger a Cloud Tasks retry

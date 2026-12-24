@@ -24,17 +24,19 @@ from utils.mailer import SAME_MESSAGE_FOR
 SECRET = "tasks-test-secret"
 
 
-def _call(retry_count: str | None, *, html_only: bool = False):
+def _call(retry_count: str | None, *, html_only: bool = False, tries: int = 0, told=None):
     headers = {"HTTP_X_TASKS_SECRET": SECRET}
     if retry_count is not None:
         headers["HTTP_X_CLOUDTASKS_TASKRETRYCOUNT"] = retry_count
     request = RequestFactory().post(
         "/api/tasks/recap-approved-notify",
-        data=json.dumps({"recap_id": 1443, "recap_kind": "custom", "html_only": html_only}),
+        data=json.dumps(
+            {"recap_id": 1443, "recap_kind": "custom", "html_only": html_only, "tries": tries}
+        ),
         content_type="application/json",
         **headers,
     )
-    recap = SimpleNamespace(id=1443)
+    recap = SimpleNamespace(id=1443, approved=True, client_notified_at=told)
     manager = MagicMock()
     manager.select_related.return_value.get.return_value = recap
     ensure_pdf = AsyncMock()
@@ -55,6 +57,21 @@ def test_first_attempt_renders_pdf(retry_count):
     assert response.status_code == 200
     ensure_pdf.assert_awaited_once()
     assert notify.await_args.kwargs["html_only"] is False
+
+
+@pytest.mark.parametrize("tries, made_anew", [(0, {}), (1, {"force": True})])
+def test_a_later_try_makes_the_pdf_again(tries, made_anew):
+    """A photo may have been taken off the recap since the first try."""
+    _, ensure_pdf, _ = _call(None, tries=tries)
+
+    ensure_pdf.assert_awaited_once()
+    assert ensure_pdf.await_args.kwargs == made_anew
+
+
+def test_no_pdf_is_made_when_everybody_has_the_email_by_now():
+    _, ensure_pdf, _ = _call(None, tries=1, told="2026-12-24T12:00:00Z")
+
+    ensure_pdf.assert_not_awaited()
 
 
 def test_retry_after_crash_sends_link_only():
