@@ -494,9 +494,27 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
     def test_the_receipts_own_street_on_the_event_settles_it(self, name, address, printed):
         found = {"city": "Millbrook", "address": printed, "merchant": "KROGER" if "Kroger" in name else "KING SOOPERS"}
         assert not self.store_flags(name, at=address, town="Fairview", printed_store="115", **found)
+        # The same street in another state, or another chain's, is another store.
+        assert self.store_flags(name, at=address, town="Fairview  ", printed_store="115", **{**found, "state": "WA"})
+        if "Corner" not in name:  # a chain Spark knows
+            assert self.store_flags(name, at=address, town="Fairview   ", printed_store="115",
+                                    **{**found, "merchant": "PUBLIX"})
         # The same street with another house number is another store.
         found["address"] = "99" + printed
         assert self.store_flags(name, at=address, printed_store="115", town="Fairview ", **found)
+
+    def test_the_events_own_address_settles_it_as_before(self):
+        """A hyphen in the house number, as in Queens and on Oahu."""
+        assert not self.store_flags(
+            "Total Wine #903", at="31-01 Broadway, Fairview, NY 11106", town="Fairview",
+            printed_store="917", city="Millbrook", address="31-01 Broadway")
+
+    def test_a_house_number_in_the_title_is_not_a_store_number(self):
+        title = "10/20/2026 - 1920 Chestnut Place, Fairview, CO 80001 (King Soopers 1950 chestnut) \u00b7 Retail Sampling"
+        at = "1920 Chestnut Place, Fairview, CO 80001"
+        printed = {"merchant": "KING SOOPERS", "city": "Fairview", "printed_store": "115"}
+        assert not self.store_flags(title, at=at, town="Fairview", **printed)
+        assert self.store_flags(title.replace("1950", "#1950"), at=at, town="Fairview ", **printed)
 
     def test_a_towns_place_is_found_from_a_looked_up_request_address(self):
         from recaps.receipt_flags import _city_point_from_db
@@ -511,6 +529,10 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
             status=event_models.RequestMapPoint.STATUS_OK,
             resolved_address="7 Polk Line Rd, Millbrook, FL 30001, USA")
         assert _city_point_from_db("Village of Millbrook", "FL") == (26.65, -80.2)
+        event_models.AccountListEntry.objects.create(
+            tenant=self.tenant, name="Corner Liquors", address="1 A St", city="City of Fairview", state="FL",
+            lat=26.6, lng=-80.1, position_status=event_models.AccountListEntry.POSITION_OK, dedupe_key="x")
+        assert _city_point_from_db("CITY OF FAIRVIEW", "FL") == (26.6, -80.1)
         assert _city_point_from_db("Mill", "FL") is None
         assert _city_point_from_db("Village of Millbrook", "GA") is None
 
@@ -676,6 +698,20 @@ class TestReceiptAudit(AmbassadorsGraphQLTestCase):
         self.read_all({"one.jpg": receipt(ticket="999", total="137.30", tax="", subtotal="",
                                           items=[])})
         assert _check_receipt_total(r.id, True, facts)["status"] == "pass"
+
+    @pytest.mark.parametrize("batch", [False, True])
+    def test_the_review_adds_two_photos_of_one_receipt_once(self, batch):
+        from recaps.recap_review_checks import _check_receipt_total, _Facts, _gather_many
+
+        r = self.recap("Total Wine #903 Palm Beach Gardens")
+        self.file(r, "one.jpg")
+        self.file(r, "two.jpg")
+        self.read_all({"one.jpg": receipt(), "two.jpg": receipt()})
+        facts = _gather_many([r.id], True)[0][r.id] if batch else _Facts()
+        assert (facts.receipt_readings is not None) is batch
+        facts.account_spend = 62.70
+        out = _check_receipt_total(r.id, True, facts)
+        assert out["status"] == "pass", out
 
     def test_check_recaps_dry_run_writes_nothing(self):
         pbg, nmb = self.pivot_pair()

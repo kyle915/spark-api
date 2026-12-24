@@ -907,15 +907,22 @@ class TestRecapLocation(AmbassadorsGraphQLTestCase):
         ("Village of Wellington", "Wellington"),
         ("THE CITY OF INDUSTRY", "Industry"),
         ("PORTORANGE", "Port Orange"),
+        ("WESTPALMBEACH", "West Palm Beach"),
+        ("W Palm Beach", "West Palm Beach"),
+        ("FORTMYERS", "Ft. Myers"),
         ("Ft. Myers", "Fort Myers"),
+        ("STPETERSBURG", "Saint Petersburg"),
         ("Saint Petersburg", "St. Petersburg"),
+        ("PORT SAINT LUCIE", "Port St. Lucie"),
+        ("N FT MYERS", "North Fort Myers"),
+        ("E SAINT LOUIS", "East St. Louis"),
         ("Mt Pleasant", "Mount Pleasant"),
         ("N. Miami  Beach", "North Miami Beach"),
         ("O'Fallon", "OFallon"),
     ],
 )
-def test_town_key_is_one_spelling_per_town(a, b):
-    assert recap_location.town_key(a) == recap_location.town_key(b) != ""
+def test_one_town_is_the_same_however_it_is_printed(a, b):
+    assert recap_location.same_town(a, b) and recap_location.same_town(b, a)
 
 
 @pytest.mark.parametrize(
@@ -926,23 +933,36 @@ def test_town_key_is_one_spelling_per_town(a, b):
         ("North Miami", "Miami"),
         ("North Miami", "South Miami"),
         ("Palm Beach Gardens", "Palm Beach"),
-        ("Village", ""),
-        ("North", ""),
+        ("West Palm Beach", "Palm Beach"),
+        ("Village", "Village of Wellington"),
+        ("Fort", "Fort Myers"),
+        ("", ""),
+        (None, None),
     ],
 )
-def test_town_key_keeps_different_towns_apart(a, b):
-    assert recap_location.town_key(a) != recap_location.town_key(b)
+def test_two_towns_stay_two(a, b):
+    assert not recap_location.same_town(a, b)
 
 
 @pytest.mark.parametrize(
     "address,text,found",
     [
         ("7559 Polk Line Rd", "Corner Liquors 7559 Polk Line Road, Fairview, FL 30001", True),
-        ("1227 Rockbridge Road", "12/6/2026 - Mill Rd, Fairview (Kroger 1227 Rockbridge Rd) · Retail", True),
+        ("1227 Rockbridge Road", "12/6/2026 - Mill Rd, Fairview (Kroger 1227 Rockbridge Rd) \u00b7 Retail", True),
         ("4647 S CLYDE MORRIS #503", "Corner Liquors, 4647 S Clyde Morris Blvd Unit 503, Port Orange", True),
+        ("31-01 Broadway", "Corner Liquors 31-01 Broadway, Queens, NY 11106", True),
+        ("960 S State Road 7", "Corner Liquors 960 S State Road 7 Village of Wellington, FL 33414", True),
         ("844 Mill Ave", "2685 Mill Avenue, Fairview, GA 30315", False),
+        ("4006 US Highway 441", "Corner Liquors 4006 US Highway 1, Fairview, FL", False),
+        ("4400 State Road 84", "Kroger 4400 State Road 7", False),
         ("2026 Main St", "10/20/2026 - Main St", False),
+        ("2026 Main St", "Oct 20, 2026 Main St Kroger", False),
+        ("2026 Main St", "10.20.2026 Main St Kroger", False),
         ("503 Main St", "Corner Liquors #503 Main St", False),
+        ("503 Main St", "Corner Liquors # 503 Main St", False),
+        ("503 Main St", "Kroger Store 503 Main St", False),
+        ("200 Main St", "1200 Oak Plaza Suite 200 Main St, Fairview", False),
+        ("100 Main St, Springfield, IL 62701", "Kroger 100 Main St, Fairview, GA 30001", False),
         ("Polk Line Rd", "7559 Polk Line Rd", False),
         ("", "", False),
         (None, None, False),
@@ -950,3 +970,20 @@ def test_town_key_keeps_different_towns_apart(a, b):
 )
 def test_street_in_text(address, text, found):
     assert recap_location.street_in_text(address, text) is found
+
+
+@pytest.mark.parametrize(
+    "number,title,address,street_number",
+    [
+        ("1950", "King Soopers 1950 chestnut", "1920 Chestnut Place, Denver, CO 80202", True),
+        ("1950", "King Soopers #1950 chestnut", "1920 Chestnut Place, Denver, CO 80202", False),
+        # A store known by its street, and one known by its town.
+        ("540", "HEB 540 Lamar", "4006 S Lamar Blvd, Austin, TX", False),
+        ("903", "Total Wine 903 Palm Beach Gardens", "910 Northlake Blvd, Palm Beach Gardens, FL", False),
+        ("903", "Total Wine 903", "910 Northlake Blvd", False),
+        ("903", "Total Wine 903 Northlake", "", False),
+        ("", "Total Wine", "910 Northlake Blvd", False),
+    ],
+)
+def test_is_house_number(number, title, address, street_number):
+    assert recap_location.is_house_number(number, title, address) is street_number

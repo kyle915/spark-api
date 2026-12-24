@@ -148,10 +148,17 @@ def test_compare_passes_within_tolerance():
 
 
 def test_two_photos_of_one_receipt_count_once():
-    one = {**_read(38.30), "fingerprint": "same"}
-    out = compare_spend_to_receipts(38.30, [one, dict(one)], 2)
-    assert out["status"] == "pass"
-    assert "1 receipt total $38.30" in out["detail"]
+    one = {**_read(38.30), "fingerprint": "same", "ticket_key": "t", "loose_key": "l"}
+    # The second photo may miss the store's name, so only the loose key is there.
+    for again in (dict(one), {**_read(38.30), "fingerprint": "", "ticket_key": "", "loose_key": "l"}):
+        for photos in ([one, again], [again, one]):
+            out = compare_spend_to_receipts(38.30, photos, 2)
+            assert out["status"] == "pass"
+            assert "1 receipt total $38.30" in out["detail"]
+    # A return has its purchase's keys: both count.
+    returned = {**one, "total": Decimal("-38.30")}
+    for photos in ([one, returned], [returned, one]):
+        assert "receipts total $0.00" in compare_spend_to_receipts(38.30, photos, 2)["label"]
     # Two receipts that only cost the same are still two.
     for other in ({**_read(38.30), "fingerprint": "other"}, _read(38.30)):
         assert compare_spend_to_receipts(38.30, [one, other], 2)["status"] == "flag"

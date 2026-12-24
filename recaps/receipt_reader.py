@@ -1563,14 +1563,29 @@ TOLERANCE_ABS = Decimal("1.00")
 TOLERANCE_PCT = Decimal("0.05")
 
 
+RECEIPT_KEYS = ("fingerprint", "ticket_key", "loose_key")
+
+
+def _one_per_receipt(read: list[dict]) -> list[dict]:
+    """Leave out a second photo of a receipt already in the list. A return has
+    the keys of its purchase but another total, so both stay."""
+    kept, seen = [], set()
+    for r in read:
+        keys = {(field, r[field], r["total"]) for field in RECEIPT_KEYS if r.get(field)}
+        if not keys & seen:
+            kept.append(r)
+        seen |= keys
+    return kept
+
+
 def compare_spend_to_receipts(
     entered: float | Decimal | None, readings: list[dict], receipt_files: int
 ) -> dict:
     """Pure comparison → ``{"status", "label", "detail"}``.
 
     ``readings`` are the stored rows for this recap's receipt files
-    (``status``, ``total``, ``fingerprint``). Two photos of one receipt share
-    a fingerprint and count once; ``receipt_files`` is how many receipt-bucket
+    (``status``, ``total``, ``RECEIPT_KEYS``). Two photos of one receipt share
+    a key and a total, and count once; ``receipt_files`` is how many receipt-bucket
     images the recap has. ``na`` whenever the comparison would be a guess:
     no spend entered, no receipt images, or not every receipt has been read.
     """
@@ -1581,7 +1596,7 @@ def compare_spend_to_receipts(
     unreadable = sum(1 for r in readings if r.get("status") == "unreadable")
     if len(readings) < receipt_files:
         return {"status": "na", "label": label, "detail": "Receipts not read yet"}
-    read = list({r.get("fingerprint") or i: r for i, r in enumerate(read)}.values())
+    read = _one_per_receipt(read)
     if not read:
         return {
             "status": "na",

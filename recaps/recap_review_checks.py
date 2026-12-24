@@ -578,7 +578,7 @@ def _gather_many(
             ReceiptReading,
         )
         from recaps.products_sampled import is_products_sampled_field
-        from recaps.receipt_reader import RECEIPT_CATEGORY_RE
+        from recaps.receipt_reader import RECEIPT_CATEGORY_RE, RECEIPT_KEYS
 
         recaps = list(
             CustomRecap.objects.filter(id__in=unique_ids)
@@ -755,7 +755,7 @@ def _gather_many(
                             {
                                 "status": reading.status,
                                 "total": reading.total,
-                                "fingerprint": reading.fingerprint,
+                                **{key: getattr(reading, key) for key in RECEIPT_KEYS},
                             }
                         )
             facts.receipt_readings = (receipt_count, receipt_readings)
@@ -1354,7 +1354,7 @@ def _check_receipt_total(recap_id: int, is_custom: bool, facts: _Facts) -> dict:
             receipt_count, readings = facts.receipt_readings
         else:
             from recaps.models import CustomRecapFile, ReceiptReading
-            from recaps.receipt_reader import RECEIPT_CATEGORY_RE
+            from recaps.receipt_reader import RECEIPT_CATEGORY_RE, RECEIPT_KEYS
 
             receipt_ids = list(
                 CustomRecapFile.objects.filter(
@@ -1372,7 +1372,7 @@ def _check_receipt_total(recap_id: int, is_custom: bool, facts: _Facts) -> dict:
                         ReceiptReading.STATUS_FAILED,
                     )
                 )
-                .values("status", "total", "fingerprint")
+                .values("status", "total", *RECEIPT_KEYS)
             )
             receipt_count = len(receipt_ids)
         result = compare_spend_to_receipts(

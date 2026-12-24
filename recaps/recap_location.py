@@ -804,22 +804,61 @@ def same_street_address(a: str | None, b: str | None) -> bool:
     return not (sa and sb and sa != sb)
 
 
+_HOUSE_NUMBER_RE = re.compile(r"(?<![\w#/-])\d{1,6}(?:-\d{1,6})?(?=\s+[^\W_])")
+# "# 503", "Suite 200", "Store 412" and the year of "Oct 20, 2026".
+_NOT_A_HOUSE_NUMBER_RE = re.compile(
+    r"(?:#|\b(?:store|no|num|number|str|" + "|".join(sorted(_UNIT_WORDS)) + r")\b)\W*$"
+    r"|\d\s*[,.]\s*(?=20\d\d$)",
+    re.I,
+)
+_ROUTE_NUMBER_RE = re.compile(r"\b(?:highway|hwy|road|rd|route|rte|sr|us)\s+(\d{1,4})\b")
+
+
+def _route_number(address: str) -> str:
+    """The "7" of "960 S State Road 7": ``street_key`` stops before it."""
+    found = _ROUTE_NUMBER_RE.search(address.casefold().replace(".", "").split(",", 1)[0])
+    return found.group(1) if found else ""
+
+
 def street_in_text(address: str | None, *texts: str | None) -> bool:
-    """True when one of ``texts`` holds that street address anywhere in it:
-    after the store's name ("Corner Liquors 7559 Polk Line Rd, Fairview"), or
-    in a walk-in title ("... (Kroger 1227 Rockbridge Rd) · Retail Sampling")."""
+    """True when one of ``texts`` holds that street address after other words:
+    a store's name ("Corner Liquors 7559 Polk Line Rd, Fairview") or a walk-in
+    title ("... (Kroger 1227 Rockbridge Rd) · Retail Sampling"). Weaker proof
+    than ``same_street_address``: check the state and the chain as well."""
     if street_key(address) is None:
         return False
+    route = _route_number(address)
     for text in texts:
         for part in re.split(r"[()·]", text or ""):
-            for start in re.finditer(r"(?<![\w#/-])\d{1,6}(?=\s+[^\W_])", part):
-                if same_street_address(address, part[start.start() :]):
+            for start in _HOUSE_NUMBER_RE.finditer(part):
+                before, number = part[: start.start()], start.group()
+                if _NOT_A_HOUSE_NUMBER_RE.search(before) or (
+                    re.fullmatch(r"20\d\d", number) and re.search(r"\d\s*[,.]\s*$", before)
+                ):
+                    continue
+                rest = part[start.start() :]
+                other = _route_number(rest)
+                if same_street_address(address, rest) and not (route and other and route != other):
                     return True
     return False
 
 
+def is_house_number(number: str, title: str | None, address: str | None) -> bool:
+    """True when ``number``, read as a store number, is a street number in the
+    title: "King Soopers 1950 chestnut" for an event at 1920 Chestnut Place."""
+    here = street_key(address)
+    found = re.search(rf"(?<![\w#])0*{re.escape(number)}\s+\S.*", title or "") if number else None
+    there = street_key(found.group()) if found and here else None
+    return bool(
+        there and there.name[0] == here.name[0] and abs(int(there.number) - int(here.number)) < 100
+    )
+
+
 _TOWN_KIND_RE = re.compile(r"^(?:the\s+)?(?:village|city|town|township|borough)\s+of\s+(?=\S)", re.I)
-_TOWN_SPELLINGS = {"saint": "st", "fort": "ft", "mount": "mt"}
+_TOWN_LONG = {"st": "saint", "ft": "fort", "mt": "mount"}
+_TOWN_SHORT = {long: short for short, long in _TOWN_LONG.items()}
+_COMPASS_LONG = {"n": "north", "s": "south", "e": "east", "w": "west"}
+_COMPASS_SHORT = {long: short for short, long in _COMPASS_LONG.items()}
 
 
 def town_name(city: str | None) -> str:
@@ -827,14 +866,23 @@ def town_name(city: str | None) -> str:
     return _TOWN_KIND_RE.sub("", " ".join((city or "").split()))
 
 
-def town_key(city: str | None) -> str:
-    """One spelling for a town, however it is printed: "Village of Wellington"
-    and "Wellington", "PORTORANGE" and "Port Orange", "Ft. Myers" and "Fort
-    Myers", "N Miami Beach" and "North Miami Beach"."""
+def town_keys(city: str | None) -> frozenset[str]:
+    """The ways one town is printed, without spaces: "West Palm Beach" gives
+    "westpalmbeach" and "wpalmbeach"."""
     words = re.findall(r"[^\W_]+", town_name(city).casefold().replace("'", ""))
-    if len(words) > 1:
-        words[0] = _TOWN_SPELLINGS.get(words[0], _DIRECTIONS.get(words[0], words[0]))
-    return "".join(words)
+    if len(words) < 2:
+        return frozenset(words)
+    first, rest = words[0], words[1:]
+    return frozenset(
+        "".join(spelling.get(w, w) for w in [compass.get(first, first), *rest])
+        for spelling, compass in (({}, {}), (_TOWN_LONG, _COMPASS_LONG), (_TOWN_SHORT, _COMPASS_SHORT))
+    )
+
+
+def same_town(a: str | None, b: str | None) -> bool:
+    """True for one town written two ways: "Village of Wellington" and
+    "Wellington", "PORTORANGE" and "Port Orange", "Ft. Myers" and "Fort Myers"."""
+    return bool(town_keys(a) & town_keys(b))
 
 
 _WALKIN_TITLE_RE = re.compile(r"^\s*\d{1,2}/\d{1,2}/\d{4}\s*-\s*")

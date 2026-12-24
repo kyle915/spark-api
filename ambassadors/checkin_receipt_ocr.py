@@ -53,6 +53,9 @@ from recaps.photo_reuse import _family_ids, normalize_content_sha256
 from recaps.recap_location import (
     ChainIndex,
     chain_in_text,
+    is_house_number,
+    parse_address_geo,
+    same_street_address,
     street_in_text,
     title_store_text,
 )
@@ -1005,7 +1008,7 @@ def check_store_mismatch(
         or getattr(req, "retailer_address", None)
         or ""
     ).strip()
-    if street_in_text(r_address, s_address, getattr(event, "name", "")):
+    if same_street_address(r_address, s_address):
         return None
 
     retailers: list[tuple[int, str]] = []
@@ -1053,6 +1056,9 @@ def check_store_mismatch(
         if not s_num_in_name and (not s_chain or e_chain == s_chain):
             s_num_in_name = e_num
 
+    if any(is_house_number(s_num_in_name, t, s_address) for t in (shift_store_name, event_name)):
+        s_num_in_name = ""
+
     s_num = (
         parse_store_number(store_number_override)
         or parse_store_number(prefill.get("number"))
@@ -1076,6 +1082,14 @@ def check_store_mismatch(
             "receiptStore": receipt_label,
             "shiftStore": shift_label,
         }
+
+    # The receipt's street is on the shift, after the store's name or in the title.
+    s_state = parse_address_geo(s_address).state_code
+    r_state = (reading.get("state_code") or "").strip().upper()
+    if not (r_state and s_state and r_state != s_state) and street_in_text(
+        r_address, s_address, event_name
+    ):
+        return None
 
     # 2. Both sides carry a store # (without conflicting chains) and the # differs.
     if r_num and s_num and r_num != s_num:
