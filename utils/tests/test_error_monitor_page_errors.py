@@ -2,6 +2,7 @@
 own saves them and emails staff."""
 import asyncio
 import logging
+import threading
 import time
 from datetime import timedelta
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import patch
 import pytest
 import strawberry
 from django.contrib.auth.models import AnonymousUser
-from django.db import OperationalError
+from django.db import OperationalError, connection, transaction
 from django.db.models import F
 from django.test import RequestFactory
 from django.utils import timezone
@@ -85,6 +86,17 @@ def log_on_the_loop(name: str, function: str = "resolver") -> None:
     finish()
 
 
+def crash(n: int) -> dict:
+    return {
+        "signature": f"X:{n}",
+        "message": "m",
+        "location": "",
+        "tb": "",
+        "notice_every": None,
+        "email": True,
+    }
+
+
 @pytest.fixture
 def alerts(settings):
     settings.BACKEND_ERRORS_SAVED_LATER = True
@@ -144,6 +156,20 @@ class TestPageErrors:
             assert "no such person" in text
             assert "pat@example.com" not in text and "hunter22x" not in text
 
+    def test_an_email_that_was_refused_is_sent_an_hour_later(self, alerts):
+        alerts.return_value = False
+        ask("{ broken }")
+        ask("{ broken }")
+        assert alerts.call_count == 1
+        BackendErrorEvent.objects.update(last_alerted_at=F("last_alerted_at") - timedelta(hours=1))
+        alerts.return_value = None
+        ask("{ broken }")
+        assert alerts.call_count == 2
+
+    def test_a_character_the_database_refuses_is_left_out(self, alerts):
+        ask('{ broken(words: "one\\u0000two") }')
+        assert "onetwo" in BackendErrorEvent.objects.get().message
+
     def test_no_email_while_messages_are_held_back(self, alerts):
         with suppress_outbound():
             ask("{ broken }")
@@ -155,6 +181,54 @@ class TestPageErrors:
         ask("{ broken }")
         assert not BackendErrorEvent.objects.exists()
         assert "reporting failed" not in caplog.text
+
+
+@pytest.mark.django_db(transaction=True)
+class TestThreads:
+    def test_an_error_outlives_the_transaction_it_happened_in(self, alerts):
+        with pytest.raises(ZeroDivisionError), transaction.atomic():
+            report_backend_error(signature="X:y", message="m")
+            finish()
+            1 / 0  # noqa: B018
+        assert BackendErrorEvent.objects.get().count == 1
+        alerts.assert_called_once()
+
+    def test_a_slow_email_does_not_hold_up_other_errors(self, alerts):
+        """The email of one thread's error, while a page logs another one."""
+        sending, done = threading.Event(), threading.Event()
+
+        def slow(row):
+            if "slow" in row.signature:
+                sending.set()
+                assert done.wait(20)
+
+        alerts.side_effect = slow
+        logger = logging.getLogger("spark.test.pages")
+        handler = error_monitor.ErrorEventLogHandler()
+        logger.addHandler(handler)
+
+        def other_thread():
+            try:
+                logger.error("mine", extra={"graphql_field": "slow"})
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=other_thread)
+        try:
+            thread.start()
+            assert sending.wait(20)
+
+            async def request():
+                logger.error("a page")
+
+            started = time.monotonic()
+            asyncio.run(request())
+            assert time.monotonic() - started < 5
+        finally:
+            done.set()
+            thread.join(20)
+            logger.removeHandler(handler)
+        finish()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -182,6 +256,32 @@ class TestDatabaseAway:
         assert len(tries) == 2
         assert BackendErrorEvent.objects.get().count == 1
         alerts.assert_called_once()
+
+    def test_a_connection_lost_after_the_count_does_not_count_twice(self, alerts):
+        ask("{ broken }")
+        real, tries = BackendErrorEvent.refresh_from_db, []
+
+        def lost_once(row, *args, **kwargs):
+            tries.append(row)
+            if len(tries) == 1:
+                raise OperationalError("server closed the connection unexpectedly")
+            return real(row, *args, **kwargs)
+
+        with patch.object(BackendErrorEvent, "refresh_from_db", lost_once):
+            ask("{ broken }")
+        assert len(tries) == 2
+        assert BackendErrorEvent.objects.get().count == 2
+
+    def test_after_an_outage_staff_get_a_few_emails(self, alerts):
+        away = OperationalError("remaining connection slots are reserved")
+        with patch.object(BackendErrorEvent.objects, "get_or_create", side_effect=away):
+            for n in range(8):
+                assert not error_monitor._save(crash(n))
+        for n in range(8):
+            error_monitor._save_later(crash(n))
+        finish()
+        assert BackendErrorEvent.objects.count() == 8
+        assert alerts.call_count == error_monitor.PAGE_ALERTS_AN_HOUR
 
     def test_it_gives_up_when_the_database_stays_away(self, alerts, caplog):
         away = OperationalError("remaining connection slots are reserved")

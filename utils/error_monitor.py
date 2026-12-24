@@ -20,8 +20,9 @@ gated by settings.BACKEND_ERROR_ALERTS_ENABLED (defaults to on only when
 DEBUG is off) so tests/CI don't pollute outboxes.
 
 Page requests run on the event loop, where Django refuses to use the database
-(``SynchronousOnlyOperation``). Their errors go to a thread that saves them, and
-so does any error that came while the database was away: that thread tries again.
+(``SynchronousOnlyOperation``). Their errors go to a thread that saves them. So
+do errors inside a transaction, which would be lost with it, and errors that came
+while the database was away: that thread tries again.
 
 EVERYTHING here is best-effort: the monitor must never raise into the
 request that triggered it, and must never recurse (an error while
@@ -35,6 +36,7 @@ import atexit
 import logging
 import queue
 import re
+import signal
 import threading
 import time
 import traceback as tb_module
@@ -42,9 +44,9 @@ from contextvars import ContextVar
 from datetime import timedelta
 
 ALERT_MIN_INTERVAL = timedelta(hours=1)
-# A fault in a page comes back each time somebody opens that page, so staff hear
-# once a day. One bad hour can break every page: after this many emails in an
-# hour, the other faults are only saved.
+# For the errors that the thread saves. A fault in a page comes back each time
+# somebody opens that page, so staff hear once a day. One bad hour can break every
+# page: after about this many emails in an hour, the other faults are only saved.
 PAGE_ALERT_INTERVAL = timedelta(hours=23)
 PAGE_ALERTS_AN_HOUR = 5
 
@@ -64,8 +66,9 @@ _JOB_LOGGER = re.compile(r"digest\.(rollup_)?cron|.+\.cron(_views)?$")
 _waiting: queue.Queue = queue.Queue(maxsize=50)
 _saver: threading.Thread | None = None
 _saver_lock = threading.Lock()
-# Seconds between tries while the database is away.
-_TRY_AGAIN_AFTER = (10, 30, 60, 120, 300)
+# Seconds between tries while the database is away: ten minutes in all. Short, so
+# that what waits is saved soon after the database is back.
+_TRY_AGAIN_AFTER = (10,) + (30,) * 20
 _EXIT_SECONDS = 5
 
 _local = threading.local()
@@ -108,8 +111,8 @@ def report_backend_error(
         "email": email,
     }
     if _on_the_event_loop():
-        _save_later(error, page=notice_every is None)
-    elif not _save(**error):
+        _save_later(error)
+    elif not (_in_a_transaction() and _save_later(error)) and not _save(error):
         _save_later(error)
 
 
@@ -121,7 +124,14 @@ def _on_the_event_loop() -> bool:
     return True
 
 
-def _save_later(error: dict, *, page: bool = False) -> None:
+def _in_a_transaction() -> bool:
+    from django.db import connection
+
+    return connection.in_atomic_block
+
+
+def _save_later(error: dict) -> bool:
+    """Leave an error to the thread. False when there is no such thread."""
     global _saver
     try:
         from django.conf import settings
@@ -129,9 +139,10 @@ def _save_later(error: dict, *, page: bool = False) -> None:
         from utils.outbound import outbound_suppressed
 
         if not getattr(settings, "BACKEND_ERRORS_SAVED_LATER", False):
-            return
+            return False
         # The thread does not know what the request it came from holds back.
         email = error["email"] and not outbound_suppressed()
+        page = error["notice_every"] is None
         _waiting.put_nowait({**error, "email": email, "page": page})
         with _saver_lock:
             if _saver is None or not _saver.is_alive():
@@ -141,6 +152,7 @@ def _save_later(error: dict, *, page: bool = False) -> None:
         _internal_logger.warning("error-monitor: too many errors at once, one left out")
     except Exception:
         _internal_logger.warning("error-monitor reporting failed", exc_info=True)
+    return True
 
 
 def _save_waiting() -> None:
@@ -152,7 +164,7 @@ def _save_waiting() -> None:
         try:
             for seconds in (0, *_TRY_AGAIN_AFTER):
                 time.sleep(seconds)
-                if save(**error):
+                if save(error):
                     break
         except Exception:
             _internal_logger.warning("error-monitor reporting failed", exc_info=True)
@@ -163,6 +175,13 @@ def _save_waiting() -> None:
 @atexit.register
 def _finish_saving() -> None:
     """A command that ends right after an error gives it a few seconds."""
+    if not _waiting.unfinished_tasks:
+        return
+    try:
+        # The server stops its other worker with this signal meanwhile.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except ValueError:  # not the main thread
+        pass
     end = time.monotonic() + _EXIT_SECONDS
     while _waiting.unfinished_tasks and time.monotonic() < end:
         time.sleep(0.05)
@@ -174,19 +193,13 @@ def _alerts_since(moment):
     return BackendErrorEvent.objects.filter(last_alerted_at__gte=moment)
 
 
-def _save(
-    *,
-    signature: str,
-    message: str,
-    location: str,
-    tb: str,
-    notice_every: timedelta | None,
-    email: bool,
-    page: bool = False,
-) -> bool:
-    """Save one error and email staff. False when the database did not answer."""
+def _save(error: dict) -> bool:
+    """Save one error and email staff. False when the database did not answer:
+    ``error`` then remembers whether it was counted, for the next try."""
     from django.db import InterfaceError, OperationalError
 
+    signature, location = error["signature"][:255], error["location"][:255]
+    notice_every, page = error["notice_every"], error.get("page", False)
     _local.reporting = True
     try:
         from django.conf import settings
@@ -196,28 +209,33 @@ def _save(
         from digest.models import BackendErrorEvent
         from utils.log_cleanup import clean
 
+        # Postgres does not take a NUL character.
+        message, tb = (error[k].replace("\x00", "") for k in ("message", "tb"))
         if page:
             # It can repeat what somebody typed on the page.
             message, tb = clean(message), clean(tb)
         row, created = BackendErrorEvent.objects.get_or_create(
-            signature=signature[:255],
+            signature=signature,
             defaults={
                 "message": message[:5000],
-                "location": location[:255],
+                "location": location,
                 "traceback": tb[:20000],
             },
         )
         if not created:
-            BackendErrorEvent.objects.filter(pk=row.pk).update(
-                count=F("count") + 1,
-                message=message[:5000],
-                location=location[:255],
-                traceback=tb[:20000],
-                last_seen=timezone.now(),
-            )
+            if not error.get("counted"):
+                BackendErrorEvent.objects.filter(pk=row.pk).update(
+                    count=F("count") + 1,
+                    message=message[:5000],
+                    location=location,
+                    traceback=tb[:20000],
+                    last_seen=timezone.now(),
+                )
+                error["counted"] = True
             row.refresh_from_db()
+        error["counted"] = True
 
-        if not email or not getattr(settings, "BACKEND_ERROR_ALERTS_ENABLED", False):
+        if not error["email"] or not getattr(settings, "BACKEND_ERROR_ALERTS_ENABLED", False):
             return True
         now = timezone.now()
         previous = row.last_alerted_at
@@ -234,15 +252,19 @@ def _save(
         if not claimed:
             return True
         if notice_every is None:
-            _send_alert(row)
+            if _send_alert(row) is False and page:
+                # Not accepted: try again in an hour, not tomorrow.
+                BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
+                    last_alerted_at=now - PAGE_ALERT_INTERVAL + ALERT_MIN_INTERVAL
+                )
         elif _send_notice(row, f"alert {row.signature}, after {previous}") is False:
             # Not accepted: give the slot back, or a day would pass unheard. When
             # nobody knows, the next one is the same email to the mail service.
             BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
                 last_alerted_at=previous
             )
-    except (InterfaceError, OperationalError) as error:
-        _internal_logger.warning("error-monitor reporting failed: %s", type(error).__name__)
+    except (InterfaceError, OperationalError) as away:
+        _internal_logger.warning("error-monitor reporting failed: %s", type(away).__name__)
         return False
     except Exception:
         _internal_logger.warning("error-monitor reporting failed", exc_info=True)
@@ -251,7 +273,8 @@ def _save(
     return True
 
 
-def _send_alert(row) -> None:
+def _send_alert(row) -> bool | None:
+    """Email one error. False when not accepted."""
     import html as _html
 
     body = f"""
@@ -267,7 +290,7 @@ def _send_alert(row) -> None:
        a day when it comes from a page. System health lists them all.</p>
     """
 
-    _email_staff(f"[Spark alert] {row.signature} (×{row.count})", body)
+    return _email_staff(f"[Spark alert] {row.signature} (×{row.count})", body)
 
 
 def _send_notice(row, message: str) -> bool | None:
@@ -306,6 +329,15 @@ def _email_staff(subject: str, body: str, message: str = "") -> bool | None:
 
 class ErrorEventLogHandler(logging.Handler):
     """Funnels every ERROR-level log record into report_backend_error."""
+
+    def handle(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+        """As in ``logging.Handler``, without its lock. ``emit`` shares nothing
+        between threads, and it can wait for the database or the mail service:
+        with the lock, every other thread that logs an error would wait too."""
+        kept = self.filter(record)
+        if kept:
+            self.emit(kept if isinstance(kept, logging.LogRecord) else record)
+        return kept
 
     def emit(self, record: logging.LogRecord) -> None:  # pragma: no cover - thin
         try:
