@@ -122,6 +122,10 @@ def test_values_the_database_repeats():
     for text in (
         'invalid input syntax for type integer: "Jordan Sample"',
         "invalid literal for int() with base 10: 'Jordan Sample'",
+        "Field 'id' expected a number but got 'Jordan Sample'.",
+        "Field 'id' expected a number but got ['Jordan Sample'].",
+        "ValidationError: ['“Jordan “J” Sample” is not a valid UUID.']",
+        "“Jordan Sample” value has an invalid date format.",
         "syntax error\nLINE 1: SELECT 'Jordan Sample'",
     ):
         assert "Sample" not in line(text)

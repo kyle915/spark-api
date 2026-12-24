@@ -8,10 +8,12 @@ logs every error (including expected business denials like "Event not
 found."), which would flood the monitor with noise. This override splits
 them:
 
-- expected: the resolver deliberately raised GraphQLError → INFO log only.
+- expected: the resolver deliberately raised GraphQLError, or said no in
+  another way → INFO log only.
 - unexpected: any other exception type escaped a resolver → ERROR log with
   exc_info, which the ErrorEventLogHandler turns into a BackendErrorEvent +
-  throttled alert email.
+  throttled alert email. When it says what was wrong with the request, there is
+  no email: anybody can send a wrong id.
 """
 
 from __future__ import annotations
@@ -19,7 +21,10 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 import re
+import traceback
 
+from django.core.exceptions import ValidationError
+from django.db import DataError
 from graphql import GraphQLError
 from gqlauth.core.middlewares import JwtSchema
 import strawberry
@@ -52,6 +57,12 @@ _NOT_IN_ENUM = re.compile(r"Value .* does not exist in '(\w+)' enum.*", re.S)
 _CANNOT_REPRESENT = re.compile(r"cannot represent[\w \-]*")
 _NAME_IN_QUOTES = re.compile(r"(['\"])([$@]{0,2}[A-Za-z_][\w.!\[\]():]{0,79})\1")
 _WRONG_ID = re.compile(r"\b(Invalid [\w ]{1,40}?: ?)(?!\d{1,18}\b)\S.*", re.S)
+# How Python, Django and the database say that a value cannot be used.
+_UNUSABLE = re.compile(
+    r"invalid literal for|expected a number but got|could not convert string|isoformat string"
+    r"|badly formed|out of range|cannot contain NUL",
+    re.I,
+)
 _WORDS = 300
 # How much of an error's own text is written. It can repeat all that was sent, and
 # would leave no room in the line for the traceback.
@@ -69,6 +80,31 @@ def _library_words(message: str) -> str:
         text = text[: represent.end()]
     text = _NAME_IN_QUOTES.sub(r"\2", text)
     return re.split(r"['\"{]", text, maxsplit=1)[0].strip()
+
+
+def _refused(error, original) -> bool:
+    """The resolver said no, by the activity log's rule. A permission error of the
+    system itself, such as a file that cannot be opened, has a number."""
+    return isinstance(original, GraphQLError) or (
+        getattr(original, "errno", None) is None
+        and security_log_graphql._refusal(error) is not None
+    )
+
+
+def _about_the_request(original) -> bool:
+    """Whether the error is about a value that was sent, not a fault in Spark."""
+    if isinstance(original, ValidationError):
+        return True
+    if not isinstance(original, (ValueError, DataError)):
+        return False
+    if _UNUSABLE.search(str(original)):
+        return True
+    # Our own ``raise ValueError("Tenant not found.")``.
+    last = traceback.extract_tb(original.__traceback__)[-1:]
+    return any(
+        "site-packages" not in one.filename and (one.line or "").startswith("raise ")
+        for one in last
+    )
 
 
 def _field(error) -> str:
@@ -136,7 +172,7 @@ class MonitoredJwtSchema(JwtSchema):
     def process_errors(self, errors, execution_context=None) -> None:
         for error in errors or []:
             original = getattr(error, "original_error", None)
-            if original is None or isinstance(original, GraphQLError):
+            if original is None or _refused(error, original):
                 # Query validation problems / deliberate business denials —
                 # normal traffic, not incidents.
                 _expected_logger.info("GraphQL error: %s", expected_words(error))
@@ -146,5 +182,8 @@ class MonitoredJwtSchema(JwtSchema):
                 getattr(error, "path", None),
                 shorter(str(error.message), _MESSAGE),
                 exc_info=(type(original), original, original.__traceback__),
-                extra={"graphql_field": _field(error)},
+                extra={
+                    "graphql_field": _field(error),
+                    "about_the_request": _about_the_request(original),
+                },
             )

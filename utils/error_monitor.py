@@ -49,6 +49,7 @@ ALERT_MIN_INTERVAL = timedelta(hours=1)
 # page: after about this many emails in an hour, the other faults are only saved.
 PAGE_ALERT_INTERVAL = timedelta(hours=23)
 PAGE_ALERTS_AN_HOUR = 5
+_LAST_ALERT = " Spark sends no more of these for the next hour: look there for other errors."
 
 # A scheduled job that fails would fail again on each run, so staff hear once a
 # day. Its view logs the exception first and then answers 500: the 500 is the
@@ -211,8 +212,8 @@ def _save(error: dict) -> bool:
 
         # Postgres does not take a NUL character.
         message, tb = (error[k].replace("\x00", "") for k in ("message", "tb"))
-        if page:
-            # It can repeat what somebody typed on the page.
+        if "page" in error:
+            # What the thread saves can repeat what somebody typed on a page.
             message, tb = clean(message), clean(tb)
         row, created = BackendErrorEvent.objects.get_or_create(
             signature=signature,
@@ -242,7 +243,8 @@ def _save(error: dict) -> bool:
         every = notice_every or (PAGE_ALERT_INTERVAL if page else ALERT_MIN_INTERVAL)
         if previous and now - previous < every:
             return True
-        if page and _alerts_since(now - timedelta(hours=1)).count() >= PAGE_ALERTS_AN_HOUR:
+        sent = _alerts_since(now - timedelta(hours=1)).count() if page else 0
+        if sent >= PAGE_ALERTS_AN_HOUR:
             return True
         # Claim the alert slot BEFORE sending so a slow/failing send can't
         # stampede duplicate emails from concurrent requests.
@@ -252,7 +254,8 @@ def _save(error: dict) -> bool:
         if not claimed:
             return True
         if notice_every is None:
-            if _send_alert(row) is False and page:
+            more = "" if sent + 1 < PAGE_ALERTS_AN_HOUR else _LAST_ALERT
+            if _send_alert(row, more) is False and page:
                 # Not accepted: try again in an hour, not tomorrow.
                 BackendErrorEvent.objects.filter(pk=row.pk, last_alerted_at=now).update(
                     last_alerted_at=now - PAGE_ALERT_INTERVAL + ALERT_MIN_INTERVAL
@@ -273,7 +276,7 @@ def _save(error: dict) -> bool:
     return True
 
 
-def _send_alert(row) -> bool | None:
+def _send_alert(row, more: str = "") -> bool | None:
     """Email one error. False when not accepted."""
     import html as _html
 
@@ -287,7 +290,7 @@ def _send_alert(row) -> bool | None:
     <p style="margin:12px 0 4px"><b>Traceback (tail)</b></p>
     <pre style="white-space:pre-wrap;background:#f5f5f5;padding:8px">{_html.escape(row.traceback[-4000:] or "-")}</pre>
     <p style="color:#888">The same error is emailed at most once an hour, or once
-       a day when it comes from a page. System health lists them all.</p>
+       a day when it comes from a page. System health lists them all.{more}</p>
     """
 
     return _email_staff(f"[Spark alert] {row.signature} (×{row.count})", body)
@@ -385,7 +388,8 @@ class ErrorEventLogHandler(logging.Handler):
                 location=location,
                 tb=tb,
                 notice_every=JOB_ALERT_INTERVAL if is_job else None,
-                email=is_job or not (job or from_job_view),
+                email=(is_job or not (job or from_job_view))
+                and not getattr(record, "about_the_request", False),
             )
             if job and not is_job and not from_job_view:
                 # The signature its 500 has, so that both count as one.

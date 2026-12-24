@@ -1,6 +1,7 @@
 """Errors on the event loop, where the database cannot be used: a thread of its
 own saves them and emails staff."""
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -10,9 +11,11 @@ from unittest.mock import patch
 
 import pytest
 import strawberry
+from asgiref.sync import sync_to_async
 from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import PermissionDenied
 from django.db import OperationalError, connection, transaction
-from django.db.models import F
+from django.db.models import F, UUIDField
 from django.test import RequestFactory
 from django.utils import timezone
 from gqlauth.core.middlewares import USER_OR_ERROR_KEY, UserOrError
@@ -23,18 +26,40 @@ from utils.error_monitor import report_backend_error
 from utils.graphql.monitored_schema import MonitoredJwtSchema
 from utils.outbound import suppress_outbound
 
-SIGNATURE = "ValueError:spark.graphql:process_errors:broken"
+SIGNATURE = "RuntimeError:spark.graphql:process_errors:broken"
 
 
 @strawberry.type
 class Query:
     @strawberry.field
     async def broken(self, words: str = "kaput") -> str:
-        raise ValueError(words)
+        raise RuntimeError(words)
 
     @strawberry.field
     async def also_broken(self) -> str:
-        raise ValueError("kaput")
+        raise RuntimeError("kaput")
+
+    @strawberry.field
+    async def refused(self, how: str, typed: str = "Pat Smith, 12 Elm St") -> str:
+        if how == "partner":
+            raise PermissionError("Outside providers cannot view this.")
+        if how == "client":
+            raise PermissionDenied("Only staff can view this.")
+        if how == "tenant":
+            raise ValueError("Not allowed for this tenant.")
+        if how == "file":
+            raise PermissionError(13, "Permission denied", "/code/report.pdf")
+        if how == "character":
+            await sync_to_async(BackendErrorEvent.objects.filter(signature="a\x00").exists)()
+        if how == "ours":
+            raise ValueError("Invalid tenant id.")
+        if how == "filter":
+            BackendErrorEvent.objects.filter(pk=typed)
+        if how == "library":
+            json.loads("{")
+        if how == "uuid":
+            UUIDField().to_python(typed)
+        return str(int(typed))
 
 
 schema = MonitoredJwtSchema(query=Query)
@@ -170,6 +195,41 @@ class TestPageErrors:
         ask('{ broken(words: "one\\u0000two") }')
         assert "onetwo" in BackendErrorEvent.objects.get().message
 
+    @pytest.mark.parametrize("how", ["partner", "client", "tenant"])
+    def test_a_refusal_is_not_an_error(self, alerts, how):
+        ask(f'{{ refused(how: "{how}") }}')
+        assert not BackendErrorEvent.objects.exists()
+
+    @pytest.mark.parametrize(
+        "how,kind",
+        [
+            ("ours", "ValueError"),
+            ("filter", "ValueError"),
+            ("uuid", "ValidationError"),
+            ("number", "ValueError"),
+            ("character", "DataError"),
+        ],
+    )
+    def test_a_wrong_value_is_listed_without_an_email(self, alerts, how, kind):
+        ask(f'{{ refused(how: "{how}") }}')
+        row = BackendErrorEvent.objects.get()
+        assert row.signature == f"{kind}:spark.graphql:process_errors:refused"
+        assert "Pat Smith" not in row.message + row.traceback
+        alerts.assert_not_called()
+
+    @pytest.mark.parametrize("how", ["file", "library"])
+    def test_a_fault_of_the_same_kind_is_emailed(self, alerts, how):
+        ask(f'{{ refused(how: "{how}") }}')
+        alerts.assert_called_once()
+
+    def test_the_last_email_of_the_hour_says_so(self, settings):
+        settings.BACKEND_ERRORS_SAVED_LATER = settings.BACKEND_ERROR_ALERTS_ENABLED = True
+        with patch("utils.error_monitor._email_staff") as send:
+            for n in range(error_monitor.PAGE_ALERTS_AN_HOUR + 1):
+                log_on_the_loop("report", f"resolver_{n}")
+        said = ["no more of these" in call.args[1] for call in send.call_args_list]
+        assert said == [False] * (error_monitor.PAGE_ALERTS_AN_HOUR - 1) + [True]
+
     def test_no_email_while_messages_are_held_back(self, alerts):
         with suppress_outbound():
             ask("{ broken }")
@@ -197,7 +257,7 @@ class TestThreads:
         """The email of one thread's error, while a page logs another one."""
         sending, done = threading.Event(), threading.Event()
 
-        def slow(row):
+        def slow(row, more):
             if "slow" in row.signature:
                 sending.set()
                 assert done.wait(20)
