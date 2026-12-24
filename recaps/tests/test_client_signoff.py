@@ -506,8 +506,8 @@ def _assert_offers_feedback_without_asking(html: str) -> None:
     assert "View recap" in text or "View the recap" in text
     assert f'<a href="{FEEDBACK_URL}"' in html
     assert (
-        f"Something look off? Leave feedback ({FEEDBACK_URL}) on the recap, "
-        "or just reply to this email. It goes straight to our team."
+        f"Something look off? Leave feedback ({FEEDBACK_URL}) on the recap "
+        "and it goes straight to our team."
     ) in text
 
     # The feedback address itself holds "signoff", so read the words without it.

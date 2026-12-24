@@ -258,9 +258,9 @@ BUILTIN_HELP_DOCS: tuple[dict[str, Any], ...] = (
             "(Retail, Event, Seeding) or date window, or search by store or R-ID. Click any row to open "
             "the Quick-Peek drawer (keyboard j/k to step), or click through to the full recap to see "
             "photos, metrics, and shopper quotes and to share it by email or PDF. If something looks off, "
-            "leave feedback on the recap and it goes to the Ignite team. The Ignite team checks the "
-            "recaps it files before a brand sees them, so brand clients have nothing to "
-            "approve or sign off."
+            "leave feedback on the recap and it goes to the Ignite team. When Ignite runs your program, "
+            "our team checks each recap before you see it, so there is nothing for you to approve. "
+            "If you run your own workspace, you approve your visits in Team Onboarding."
         ),
     },
     {

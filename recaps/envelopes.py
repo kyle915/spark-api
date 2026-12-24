@@ -404,8 +404,7 @@ class RecapShareLinkMailer(Mailer):
             '<p style="margin:0 0 16px;color:#444">Something look off? '
             f'<a href="{escape(feedback_url)}" '
             'style="color:#324b11;text-decoration:underline">Leave feedback</a> '
-            "on the recap, or just reply to this email. "
-            "It goes straight to our team.</p>"
+            "on the recap and it goes straight to our team.</p>"
             '<p style="color:#888;margin-top:16px">— Spark by Ignite Productions</p>'
             "</div>"
         )
