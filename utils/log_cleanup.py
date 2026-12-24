@@ -112,6 +112,9 @@ _BAD_VALUE = re.compile(
     r"(?:'[^\n]*'|\"[^\n]*\")",
     re.I,
 )
+# Django's words for a value that does not fit its field.
+_NOT_A_NUMBER = re.compile(r"(\bexpected a number but got )[^\n]+")
+_NOT_VALID = re.compile(r"(?m)^([^“\n]*)“.*”(?= (?:is not a|value (?:has|must)))")
 
 
 def link_ref(code) -> str | None:
@@ -201,6 +204,8 @@ def _database_values(text: str) -> str:
         text = _KEY.sub(_key, text)
     if "LINE " in text:
         text = _SQL_LINE.sub(r"\1[hidden]", text)
+    text = _NOT_A_NUMBER.sub(r"\1[hidden]", text)
+    text = _NOT_VALID.sub(r"\1[hidden]", text)
     return _BAD_VALUE.sub(r"\1[hidden]", text)
 
 

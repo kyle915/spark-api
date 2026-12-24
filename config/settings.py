@@ -1004,6 +1004,10 @@ CALENDAR_SYNC_ENABLED = env.bool("CALENDAR_SYNC_ENABLED", default=not DEBUG)
 BACKEND_ERROR_ALERTS_ENABLED = env.bool(
     "BACKEND_ERROR_ALERTS_ENABLED", default=not DEBUG
 )
+# Errors in page requests are saved by a thread with its own connection. Off in
+# dev/CI for the same reason as CALENDAR_SYNC_ENABLED: its writes would outlive
+# the test that caused them.
+BACKEND_ERRORS_SAVED_LATER = env.bool("BACKEND_ERRORS_SAVED_LATER", default=not DEBUG)
 BACKEND_ERROR_ALERT_EMAILS = env.list(
     "BACKEND_ERROR_ALERT_EMAILS", default=["kyle@igniteproductions.co"]
 )
