@@ -183,16 +183,56 @@ class TestRecapApprovalAudit(AmbassadorsGraphQLTestCase):
             self.endpoint_path,
         )
         assert result.errors is None, result.errors
-        assert result.data["submitRecapClientSignoff"]["success"] is True
+        assert result.data["submitRecapClientSignoff"] == {
+            "success": True,
+            "message": "Sign-off saved.",
+        }
         refreshed = await sync_to_async(recap_models.CustomRecap.objects.get)(
             id=recap.id
         )
         assert refreshed.client_signoff_status == "looks_good"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["legacy", "custom"])
+    async def test_client_feedback_is_answered_as_feedback(self, monkeypatch, kind):
+        monkeypatch.setattr(
+            "recaps.client_signoff.notify_ops_signoff",
+            lambda recap, kind, **kw: None,
+        )
+        make = self._make_custom_recap if kind == "custom" else self._make_recap
+        recap = await sync_to_async(make)(approved=True)
+        field = "customRecapId" if kind == "custom" else "recapId"
+        result = await self._execute_mutation_authenticated(
+            CLIENT_FEEDBACK_MUTATION % field,
+            {"id": str(recap.id), "comment": "Shelf photo is missing"},
+            self.spark_admin,
+            self.endpoint_path,
+        )
+        assert result.errors is None, result.errors
+        assert result.data["submitRecapClientSignoff"] == {
+            "success": True,
+            "message": "Feedback sent.",
+        }
+        refreshed = await sync_to_async(type(recap).objects.get)(id=recap.id)
+        assert refreshed.client_signoff_status == "has_feedback"
+        assert refreshed.client_signoff_comment == "Shelf photo is missing"
+        assert refreshed.approved is True
+
 
 CLIENT_SIGNOFF_MUTATION = """
 mutation Signoff($id: ID!, $status: String!) {
   submitRecapClientSignoff(input: { customRecapId: $id, status: $status }) {
+    success
+    message
+  }
+}
+"""
+
+CLIENT_FEEDBACK_MUTATION = """
+mutation Feedback($id: ID!, $comment: String!) {
+  submitRecapClientSignoff(
+    input: { %s: $id, status: "has_feedback", comment: $comment }
+  ) {
     success
     message
   }

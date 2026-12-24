@@ -19,6 +19,7 @@ from recaps import types
 from recaps import models
 from recaps import inputs
 from recaps.aggregates import client_can_open
+from recaps.client_signoff import HAS_FEEDBACK
 from recaps.signoff import SignoffIncomplete, assert_recap_signoff, stored_signoff_value
 from recaps.spend_amount import SpendAmountNeedsCents, guard_spend_amount
 from recaps.store_numbers import fill_quietly, store_changed
@@ -7998,10 +7999,11 @@ class RecapMutations:
             await service.set_user(info)
             kind, recap = await service.submit_recap_client_signoff()
             kwargs = {"recap": recap} if kind == "legacy" else {"custom_recap": recap}
+            left_feedback = recap.client_signoff_status == HAS_FEEDBACK
             return build_mutation_response(
                 types.RecapClientSignoffResponse,
                 success=True,
-                message="Sign-off saved.",
+                message="Feedback sent." if left_feedback else "Sign-off saved.",
                 input_obj=input,
                 **kwargs,
             )
