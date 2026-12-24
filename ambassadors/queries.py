@@ -2695,10 +2695,10 @@ class AmbassadorReviewQueries:
 
             @sync_to_async
             def get_review():
-                return queryset.get(pk=int(review_id))
+                return queryset.get(pk=resolve_id_to_int(review_id))
 
             return await get_review()
-        except (AmbassadorReview.DoesNotExist, ValueError, TypeError):
+        except (AmbassadorReview.DoesNotExist, ValueError, TypeError, GraphQLError):
             return None
 
     @strawberry.field(permission_classes=[IsClientOrSparkAdmin])
@@ -2796,10 +2796,10 @@ class AmbassadorNoteQueries:
 
             @sync_to_async
             def get_note():
-                return queryset.get(pk=int(note_id))
+                return queryset.get(pk=resolve_id_to_int(note_id))
 
             return await get_note()
-        except (AmbassadorNote.DoesNotExist, ValueError, TypeError):
+        except (AmbassadorNote.DoesNotExist, ValueError, TypeError, GraphQLError):
             return None
 
 
@@ -2897,8 +2897,8 @@ class AmbassadorSkillQueries:
 
         queryset = await _own_or_staff(info, AmbassadorSkill.objects.all())
         try:
-            return await queryset.aget(pk=int(ambassador_skill_id))
-        except (AmbassadorSkill.DoesNotExist, ValueError, TypeError):
+            return await queryset.aget(pk=resolve_id_to_int(ambassador_skill_id))
+        except (AmbassadorSkill.DoesNotExist, ValueError, TypeError, GraphQLError):
             return None
 
 

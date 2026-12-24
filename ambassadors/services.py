@@ -2224,8 +2224,8 @@ class CreateAmbassadorReviewService(BaseAmbassadorService):
         client = None
         if input.client_id:
             try:
-                client = await Client.objects._get(pk=int(input.client_id))
-            except (Client.DoesNotExist, ValueError, TypeError):
+                client = await Client.objects._get(pk=resolve_id_to_int(input.client_id))
+            except (Client.DoesNotExist, ValueError, TypeError, GraphQLError):
                 return build_mutation_response(
                     CreateAmbassadorReviewResponse,
                     success=False,
@@ -2495,11 +2495,11 @@ class AmbassadorReviewQueriesService(SparkGraphQLMixin):
             if filters:
                 # Filter by ambassador
                 if filters.ambassador_id:
-                    queryset = queryset.filter(ambassador_id=int(filters.ambassador_id))
+                    queryset = queryset.filter(ambassador_id=resolve_id_to_int(filters.ambassador_id))
 
                 # Filter by client
                 if filters.client_id:
-                    queryset = queryset.filter(client_id=int(filters.client_id))
+                    queryset = queryset.filter(client_id=resolve_id_to_int(filters.client_id))
 
                 # Filter by score range
                 if filters.min_score is not None:
@@ -2607,8 +2607,8 @@ class UpdateAmbassadorNoteService(BaseAmbassadorService):
 
         # Validate note exists
         try:
-            note = await AmbassadorNote.objects.aget(id=int(input.note_id))
-        except (AmbassadorNote.DoesNotExist, ValueError, TypeError):
+            note = await AmbassadorNote.objects.aget(id=resolve_id_to_int(input.note_id))
+        except (AmbassadorNote.DoesNotExist, ValueError, TypeError, GraphQLError):
             return build_mutation_response(
                 UpdateAmbassadorNoteResponse,
                 success=False,
@@ -2653,8 +2653,8 @@ class DeleteAmbassadorNoteService(BaseAmbassadorService):
 
         # Validate note exists
         try:
-            note = await AmbassadorNote.objects.aget(id=int(input.note_id))
-        except (AmbassadorNote.DoesNotExist, ValueError, TypeError):
+            note = await AmbassadorNote.objects.aget(id=resolve_id_to_int(input.note_id))
+        except (AmbassadorNote.DoesNotExist, ValueError, TypeError, GraphQLError):
             return build_mutation_response(
                 DeleteAmbassadorNoteResponse,
                 success=False,
@@ -2753,11 +2753,11 @@ class AmbassadorNoteQueriesService(SparkGraphQLMixin):
             if filters:
                 # Filter by ambassador
                 if filters.ambassador_id:
-                    queryset = queryset.filter(ambassador_id=int(filters.ambassador_id))
+                    queryset = queryset.filter(ambassador_id=resolve_id_to_int(filters.ambassador_id))
 
                 # Filter by created_by
                 if filters.created_by_id:
-                    queryset = queryset.filter(created_by_id=int(filters.created_by_id))
+                    queryset = queryset.filter(created_by_id=resolve_id_to_int(filters.created_by_id))
 
                 # Filter by date range
                 if filters.start_date:
@@ -3211,11 +3211,11 @@ class AmbassadorSkillQueriesService(SparkGraphQLMixin):
             if filters:
                 # Filter by ambassador
                 if filters.ambassador_id:
-                    queryset = queryset.filter(ambassador_id=int(filters.ambassador_id))
+                    queryset = queryset.filter(ambassador_id=resolve_id_to_int(filters.ambassador_id))
 
                 # Filter by skill
                 if filters.skill_id:
-                    queryset = queryset.filter(skill_id=int(filters.skill_id))
+                    queryset = queryset.filter(skill_id=resolve_id_to_int(filters.skill_id))
 
             return queryset.order_by("-created_at")
 
