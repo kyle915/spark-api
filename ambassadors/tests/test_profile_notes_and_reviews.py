@@ -11,6 +11,7 @@ from ambassadors.models import (
     AmbassadorSkill,
     Skill,
 )
+from events.models import Client
 from utils.tests.test_security_log import Base, gql
 
 SECTION = """
@@ -152,6 +153,41 @@ class TestProfileNotesAndReviews(Base):
         assert body["data"]["ambassadorReview"]["review"] == review.review
         assert body["data"]["ambassadorSkill"]["uuid"] == str(skill.uuid)
         assert len(body["data"]["ambassadorSkills"]["edges"]) == 1
+
+    def test_every_filter_reads_a_global_id(self):
+        client = Client.objects.create(
+            name="Sample client", tenant=self.brand, created_by=self.admin, updated_by=self.admin
+        )
+        skill = Skill.objects.create(
+            name=f"Another skill {self.brand.pk}", created_by=self.admin, updated_by=self.admin
+        )
+        AmbassadorSkill.objects.create(
+            ambassador=self.ambassador, skill=skill, created_by=self.admin, updated_by=self.admin
+        )
+        ids = {
+            "client": global_id("ClientType", client),
+            "by": global_id("CustomUserType", self.admin),
+            "skill": global_id("SkillType", skill),
+        }
+        added = self._change(
+            "createAmbassadorReview", ambassadorId=self.who, tenantId=self.where,
+            clientId=ids["client"], score=5, review="For the client",
+        )
+        assert added["success"], added
+        body = gql(
+            """query All($client: ID!, $by: ID!, $skill: ID!) {
+              ambassadorReviews(filters: {clientId: $client}) { edges { node { review } } }
+              ambassadorNotes(filters: {createdById: $by}) { edges { node { note } } }
+              ambassadorSkills(filters: {skillId: $skill}) { edges { node { uuid } } }
+            }""",
+            ids,
+            user=self.admin,
+        ).json()
+        assert "errors" not in body, body
+        found = {name: page["edges"] for name, page in body["data"].items()}
+        assert [e["node"]["review"] for e in found["ambassadorReviews"]] == ["For the client"]
+        assert len(found["ambassadorNotes"]) == 3
+        assert len(found["ambassadorSkills"]) == 1
 
     @pytest.mark.parametrize("wrong", ["not an id", "%%%", "Tm9wZQ=="])
     def test_a_wrong_id_finds_nothing_to_change(self, wrong):
