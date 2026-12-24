@@ -406,6 +406,8 @@ def build_month_highlight(
         ),
         deepcopy_result=False,
         domain="core_recaps",
+        # Its sentence comes from the AI service.
+        share=False,
     )
 
 

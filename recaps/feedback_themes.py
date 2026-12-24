@@ -691,6 +691,7 @@ def get_feedback_themes(
             _compute_scoped,
             should_cache=lambda d: isinstance(d, dict) and d.get("status") != STATUS_UNAVAILABLE,
             domain="core_recaps",
+            share=False,
         )
 
     row = TenantFeedbackThemes.objects.filter(

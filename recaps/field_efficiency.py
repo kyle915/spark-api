@@ -437,6 +437,8 @@ def tenant_field_efficiency(
             distributor_ids=norm_dist or None,
         ),
         domain="core_recaps",
+        # Its sentence comes from the AI service.
+        share=False,
     )
 
 

@@ -1380,6 +1380,8 @@ def build_store_profile(
         ),
         deepcopy_result=False,
         domain="all",
+        # Its text comes from the AI service.
+        share=False,
     )
 
 

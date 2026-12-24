@@ -274,6 +274,13 @@ def _compiled() -> list[tuple[str, re.Pattern, re.Pattern, re.Pattern]]:
     return out
 
 
+def prepare() -> None:
+    """Build the patterns of the known chains, about half a second of work. A
+    new copy of the server does it before its first visitor."""
+    _compiled()
+    _any_known_chain()
+
+
 def _is_own_town(tail: str, address: str | None) -> bool:
     """Is ``tail`` the town in ``address``, i.e. the words before its state?"""
     town = re.sub(r"[^a-z0-9]+$", "", tail, flags=re.I)

@@ -313,6 +313,8 @@ class StoreNames(dict):
         self._memo: dict[str, str] = {}
         # Known chain -> what this tenant calls it (recaps.chain_names).
         self.chain_names: dict[str, str] = {}
+        # Written name -> what reports show (recaps.catalog_hygiene).
+        self.cleaned: dict[tuple, str] = {}
 
     def __bool__(self) -> bool:
         # With no accepted alias there are still spellings to merge.
