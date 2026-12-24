@@ -11,7 +11,7 @@ tenantId intersects to empty), while an admin keeps the cross-tenant probe used
 by the InviteBAModal.
 """
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -59,22 +59,22 @@ class TestBookedOnDateIsolationGraphQL(AmbassadorsGraphQLTestCase):
             password="password123",
         )
 
-    async def _booked_ambassador(self, username, email, tenant):
-        """A BA booked (AmbassadorEvent) on self.on_date for `tenant`."""
+    async def _booked_ambassador(self, username, email, tenant, after_midnight=0):
+        """A BA booked (AmbassadorEvent) on self.on_date for `tenant`.
+
+        The event's date is stored `after_midnight` hours past midnight UTC.
+        """
         ba_user = await sync_to_async(self.create_user)(
             username=username, email=email, role=self.roles["ambassador"],
             password="password123",
         )
         amb = await sync_to_async(self.create_ambassador)(user=ba_user)
-        # event.date is a DateTimeField; the resolver filters with a bare
-        # `event__date=<date>`, which matches the stored datetime at midnight,
-        # so store the date at midnight (aware) for a deterministic match.
         midnight = timezone.make_aware(
             datetime.combine(timezone.now().date(), time.min)
         )
         event = await sync_to_async(self.create_event)(
             name=f"{username} Event", tenant=tenant, address="1 St",
-            date=midnight,
+            date=midnight + timedelta(hours=after_midnight),
         )
         await sync_to_async(a_models.AmbassadorEvent.objects.create)(
             ambassador=amb, event=event, tenant=tenant, is_approved=True,
@@ -138,3 +138,27 @@ class TestBookedOnDateIsolationGraphQL(AmbassadorsGraphQLTestCase):
         assert result.errors is None
         ids = set(result.data["ambassadorsBookedOnDate"])
         assert ids == {str(theirs.id)}
+
+    @pytest.mark.asyncio
+    async def test_an_event_at_midnight_at_the_venue_is_on_that_day(self):
+        """The site's forms store midnight at the venue, not midnight UTC."""
+        user = await self._admin_user("bk-day", "bkday@test.com")
+        that_day = {
+            str((await self._booked_ambassador(
+                f"bk-{hours}", f"bk{hours}@test.com", self.tenant, after_midnight=hours
+            )).id)
+            for hours in (0, 5, 8, 10)  # UTC, Eastern in winter, Pacific, Hawaii
+        }
+        for hours in (-24, -16, 24, 32):  # the days before and after
+            await self._booked_ambassador(
+                f"bk-no{hours}", f"bkno{hours}@test.com", self.tenant, after_midnight=hours
+            )
+
+        result = await self._execute_mutation(
+            BOOKED_QUERY,
+            {"onDate": self.on_date, "tenantId": str(self.tenant.id)},
+            self.endpoint_path,
+            user=user,
+        )
+        assert result.errors is None
+        assert set(result.data["ambassadorsBookedOnDate"]) == that_day

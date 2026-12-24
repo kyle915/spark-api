@@ -1898,7 +1898,13 @@ class AmbassadorEventQueries:
             # "cannot be both deferred and traversed using select_related".)
             # event__date / event__tenant_id are WHERE-clause joins, no
             # select_related required.
-            qs = a_models.AmbassadorEvent.objects.filter(event__date=target_date)
+            # event__date is a date WITH a time: the create and edit forms store
+            # midnight at the venue (06:00 UTC for Central), so a bare
+            # event__date=<day> only ever matched midnight UTC. The day sent in
+            # is read from that same column.
+            qs = a_models.AmbassadorEvent.objects.filter(
+                event__date__date=target_date
+            )
             if not is_admin:
                 # Non-admin: hard-constrain to the caller's own tenant(s).
                 allowed_tenant_ids = set(
