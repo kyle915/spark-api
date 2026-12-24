@@ -99,9 +99,9 @@ def test_only_staff_are_told_how_to_approve_a_recap():
     body = shared["body"].lower()
     for can_do in ("read", "filter", "share", "leave feedback"):
         assert can_do in body
-    assert "When Ignite runs your program" in body and "nothing for you to approve" in body
+    assert "when ignite runs your program" in body and "nothing for you to approve" in body
     # A brand that runs its own workspace has nobody at Ignite to approve for it.
-    assert "If you run your own workspace, you approve your visits" in body
+    assert "if you run your own workspace, you approve your visits" in body
     assert "approve" not in shared["tags"]
 
     staff_only = docs["builtin:admin-recap-approvals"]
