@@ -5,7 +5,7 @@ import json
 import logging
 import threading
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -49,14 +49,17 @@ class Query:
             raise ValueError("Not allowed for this tenant.")
         if how == "file":
             raise PermissionError(13, "Permission denied", "/code/report.pdf")
-        if how == "character":
-            await sync_to_async(BackendErrorEvent.objects.filter(signature="a\x00").exists)()
+        if how in ("nul", "half"):
+            text = "a\x00" if how == "nul" else "a\ud800"
+            await sync_to_async(BackendErrorEvent.objects.filter(signature=text).exists)()
+        if how == "month":
+            date.fromisoformat("9999-99-01")
         if how == "ours":
             raise ValueError("Invalid tenant id.")
         if how == "filter":
             BackendErrorEvent.objects.filter(pk=typed)
         if how == "library":
-            json.loads("{")
+            json.loads("")
         if how == "uuid":
             UUIDField().to_python(typed)
         return str(int(typed))
@@ -79,11 +82,11 @@ def finish() -> None:
         time.sleep(0.01)
 
 
-def ask(query: str) -> None:
+def ask(query: str, **variables) -> None:
     """Run a page request on an event loop, then let the thread finish."""
 
     async def request():
-        return await schema.execute(query, context_value=page())
+        return await schema.execute(query, variables, context_value=page())
 
     result = asyncio.run(request())
     assert result.errors
@@ -192,8 +195,8 @@ class TestPageErrors:
         assert alerts.call_count == 2
 
     def test_a_character_the_database_refuses_is_left_out(self, alerts):
-        ask('{ broken(words: "one\\u0000two") }')
-        assert "onetwo" in BackendErrorEvent.objects.get().message
+        ask("query($w: String!) { broken(words: $w) }", w="one\x00two \ud800 three")
+        assert "onetwo ? three" in BackendErrorEvent.objects.get().message
 
     @pytest.mark.parametrize("how", ["partner", "client", "tenant"])
     def test_a_refusal_is_not_an_error(self, alerts, how):
@@ -207,7 +210,9 @@ class TestPageErrors:
             ("filter", "ValueError"),
             ("uuid", "ValidationError"),
             ("number", "ValueError"),
-            ("character", "DataError"),
+            ("nul", "DataError"),
+            ("half", "UnicodeEncodeError"),
+            ("month", "ValueError"),
         ],
     )
     def test_a_wrong_value_is_listed_without_an_email(self, alerts, how, kind):
@@ -215,6 +220,11 @@ class TestPageErrors:
         row = BackendErrorEvent.objects.get()
         assert row.signature == f"{kind}:spark.graphql:process_errors:refused"
         assert "Pat Smith" not in row.message + row.traceback
+        alerts.assert_not_called()
+
+    @pytest.mark.parametrize("query", ["{ broken(", '{ broken(words: "\\ud800") }', "{ nothing }"])
+    def test_a_query_that_cannot_be_read_is_not_a_fault(self, alerts, query):
+        ask(query)
         alerts.assert_not_called()
 
     @pytest.mark.parametrize("how", ["file", "library"])

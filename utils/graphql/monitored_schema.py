@@ -23,6 +23,7 @@ import logging
 import re
 import traceback
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DataError
 from graphql import GraphQLError
@@ -60,9 +61,11 @@ _WRONG_ID = re.compile(r"\b(Invalid [\w ]{1,40}?: ?)(?!\d{1,18}\b)\S.*", re.S)
 # How Python, Django and the database say that a value cannot be used.
 _UNUSABLE = re.compile(
     r"invalid literal for|expected a number but got|could not convert string|isoformat string"
-    r"|badly formed|out of range|cannot contain NUL",
+    r"|badly formed|out of range|must be in|cannot contain NUL",
     re.I,
 )
+# Strawberry's words when an extension looks at a query that could not be read.
+_NO_QUERY = "No GraphQL document available"
 _WORDS = 300
 # How much of an error's own text is written. It can repeat all that was sent, and
 # would leave no room in the line for the traceback.
@@ -93,7 +96,9 @@ def _refused(error, original) -> bool:
 
 def _about_the_request(original) -> bool:
     """Whether the error is about a value that was sent, not a fault in Spark."""
-    if isinstance(original, ValidationError):
+    if isinstance(original, (ValidationError, UnicodeError)):
+        return True
+    if str(original) == _NO_QUERY:
         return True
     if not isinstance(original, (ValueError, DataError)):
         return False
@@ -102,7 +107,9 @@ def _about_the_request(original) -> bool:
     # Our own ``raise ValueError("Tenant not found.")``.
     last = traceback.extract_tb(original.__traceback__)[-1:]
     return any(
-        "site-packages" not in one.filename and (one.line or "").startswith("raise ")
+        one.filename.startswith(str(settings.BASE_DIR))
+        and "site-packages" not in one.filename
+        and (one.line or "").startswith("raise ")
         for one in last
     )
 

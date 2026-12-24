@@ -210,8 +210,11 @@ def _save(error: dict) -> bool:
         from digest.models import BackendErrorEvent
         from utils.log_cleanup import clean
 
-        # Postgres does not take a NUL character.
-        message, tb = (error[k].replace("\x00", "") for k in ("message", "tb"))
+        # Postgres takes neither a NUL nor half of a character pair.
+        message, tb = (
+            error[k].replace("\x00", "").encode("utf-8", "replace").decode()
+            for k in ("message", "tb")
+        )
         if "page" in error:
             # What the thread saves can repeat what somebody typed on a page.
             message, tb = clean(message), clean(tb)
@@ -333,14 +336,14 @@ def _email_staff(subject: str, body: str, message: str = "") -> bool | None:
 class ErrorEventLogHandler(logging.Handler):
     """Funnels every ERROR-level log record into report_backend_error."""
 
-    def handle(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+    def handle(self, record: logging.LogRecord) -> bool:
         """As in ``logging.Handler``, without its lock. ``emit`` shares nothing
         between threads, and it can wait for the database or the mail service:
         with the lock, every other thread that logs an error would wait too."""
         kept = self.filter(record)
         if kept:
             self.emit(kept if isinstance(kept, logging.LogRecord) else record)
-        return kept
+        return bool(kept)
 
     def emit(self, record: logging.LogRecord) -> None:  # pragma: no cover - thin
         try:
