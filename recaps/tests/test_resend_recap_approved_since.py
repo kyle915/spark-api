@@ -2,6 +2,7 @@
 
 import io
 import threading
+import time
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -11,6 +12,7 @@ import pytest
 from asgiref.sync import async_to_sync
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connection
 from django.utils import timezone
 
 from jobs.tests.base import JobsGraphQLTestCase
@@ -29,8 +31,9 @@ from recaps.mutation_parts.notify import (
 )
 from utils.abuse.models import AuditLogEntry
 from utils.mailer import SAME_MESSAGE_FOR
+from utils.send_once import not_sure
 from utils.tests.db_drop import end_this_connection
-from utils.tests.mail_service import mail_service
+from utils.tests.mail_service import mail_service, no_answer
 
 
 @pytest.mark.django_db(transaction=True)
@@ -708,10 +711,43 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 patch("utils.send_once.timezone.now", return_value=later),
                 patch("utils.send_once.logger") as log,
             ):
-                assert self._hand_over(recap) is True
+                # Not sent as far as anybody knows, so it must not pass for sent.
+                assert self._hand_over(recap) is False
+                assert self._hand_over(recap) is False
             assert len(mail.inbox) == 2
             assert log.error.call_count == 2
             assert "client.com" not in str(log.error.call_args_list)
+        recap.refresh_from_db()
+        assert recap.client_notified_at is None
+        assert recaps_whose_email_is_missing() == [f"legacy recap={recap.pk}"]
+
+    def test_the_command_names_every_recap_nobody_knows_about(self):
+        recaps = [
+            self._make_recap(approved=True, updated_at=timezone.now(), name=f"Unknown {n}")
+            for n in range(3)
+        ]
+        with mail_service() as mail:
+            mail.down = True
+            for recap in recaps:
+                assert self._hand_over(recap) is False
+            mail.down = False
+            later = timezone.now() + SAME_MESSAGE_FOR + timedelta(hours=1)
+            with (
+                patch("utils.send_once.timezone.now", return_value=later),
+                patch(
+                    "recaps.mutation_parts.notify._collect_recap_approved_recipients",
+                    return_value=(self.PEOPLE, None),
+                ),
+                pytest.raises(CommandError, match="send the others the link by hand") as failed,
+            ):
+                call_command(
+                    "resend_recap_approved_since",
+                    since=(timezone.now() - timedelta(days=2)).date().isoformat(),
+                    html_only=True,
+                    stdout=io.StringIO(),
+                )
+            assert mail.inbox == []
+        assert all(f"legacy #{recap.id}" in str(failed.value) for recap in recaps)
 
     def test_the_command_does_not_count_a_refused_recap_as_sent(self):
         recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Refused")
@@ -912,6 +948,80 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
 
         assert self._send_to(recap, another_run_is_faster) is False
         self._not_sent_again(recap)
+
+    def test_a_refusal_does_not_hide_that_another_run_got_no_answer(self):
+        """That other email may have arrived, so the next try must be the same
+        one. As a new email it would be a second copy."""
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Overlap")
+        waiting, answered = threading.Event(), threading.Event()
+        outcomes = {}
+
+        def refused_late():
+            waiting.set()
+            assert answered.wait(20)
+            return False
+
+        def first_run():
+            try:
+                outcomes["first"] = self._send_to(recap, refused_late)
+            finally:
+                connection.close()
+
+        def second_run():
+            try:
+                assert waiting.wait(20)
+                outcomes["second"] = self._send_to(recap, MagicMock(side_effect=no_answer()))
+            finally:
+                connection.close()
+                answered.set()
+
+        runs = [threading.Thread(target=run) for run in (first_run, second_run)]
+        for run in runs:
+            run.start()
+        for run in runs:
+            run.join(30)
+        assert outcomes == {"first": False, "second": False}
+        entry = AuditLogEntry.objects.get(kind=RECAP_READY)
+        message = entry.params["message"]
+        assert (entry.success, "unsure_since" in entry.params) == (False, True)
+        assert self._send_to(recap, lambda: True) is True
+        entry.refresh_from_db()
+        assert (entry.success, entry.params["message"]) == (True, message)
+
+    def test_a_second_run_waits_until_the_first_has_written_both(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Both")
+        between, outcomes = threading.Event(), {}
+
+        def slow_not_sure(entry):
+            if threading.current_thread().name == "first":
+                between.set()
+                time.sleep(0.5)
+            not_sure(entry)
+
+        def run(accepted):
+            def go():
+                try:
+                    if threading.current_thread().name == "second":
+                        assert between.wait(20)
+                    outcomes[threading.current_thread().name] = self._send_to(
+                        recap, lambda: accepted
+                    )
+                finally:
+                    connection.close()
+
+            return go
+
+        with patch("utils.send_once.not_sure", side_effect=slow_not_sure):
+            runs = [
+                threading.Thread(target=run(False), name="first"),
+                threading.Thread(target=run(True), name="second"),
+            ]
+            for thread in runs:
+                thread.start()
+            for thread in runs:
+                thread.join(30)
+        # Without waiting, the second run reads "sent" and nobody is emailed.
+        assert outcomes == {"first": False, "second": True}
 
     def test_the_same_address_in_other_letters_is_the_same_person(self):
         recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Letters")

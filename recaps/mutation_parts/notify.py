@@ -10,6 +10,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from events.distributor_scope import distributor_logins, hears_about_brand
@@ -446,37 +447,36 @@ def _send_recap_ready(
     """Send one person's "your recap is ready", once, and write down how it went.
 
     True when it was sent, now or by an earlier try. False when it was refused,
-    or got no answer: a later try may send it. None when this person is not to be
-    emailed. A clear no makes the next try a new email, because the provider may
-    keep its no under the old one. Without an answer the next try is the same
-    email, which cannot arrive twice.
+    or got no answer: a later try may send it. Also False when it got no answer
+    for so long that no try is safe any more: that one is left to staff, and must
+    not pass for sent. None when this person is not to be emailed.
+
+    A clear no makes the next try a new email, because the provider may keep its
+    no under the old one. Without an answer the next try is the same email, which
+    cannot arrive twice.
     """
     from utils.abuse.models import AuditLogEntry
-    from utils.send_once import claim, not_sure
+    from utils.send_once import already_sent, claim, not_sure, tries_used
 
     # No address in here: staff read this name when something is wrong.
     person = hashlib.sha256(email.strip().lower().encode()).hexdigest()[:16]
+    key = f"{type(recap).__name__}:{recap.pk}:{person}"
     tenant_id = getattr(recap_tenant(recap), "id", None)
     # Together, so that nobody ever reads "sent" before there is an answer: not a
     # second run, and not a later one when this run is cut off.
     with transaction.atomic():
-        entry = claim(
-            RECAP_READY,
-            f"{type(recap).__name__}:{recap.pk}:{person}",
-            tenant_id=tenant_id,
-            again=again,
-        )
+        entry = claim(RECAP_READY, key, tenant_id=tenant_id, again=again)
         if entry is None:
-            # Sent before. Or nobody knows, for a day: then staff were told just now.
-            return True
-        row_pk, before = entry.pk, dict(entry.params)
+            return already_sent(RECAP_READY, key, tenant_id=tenant_id)
+        row_pk, before, this_try = entry.pk, dict(entry.params), tries_used(entry)
         not_sure(entry)
 
     def write_down(success: bool, params: dict, why: str = "") -> None:
         row = AuditLogEntry.objects.filter(pk=row_pk)
         if not success:
-            # Another run may have sent it in the meantime.
-            row = row.filter(success=False)
+            # Another run may have sent it in the meantime, or be waiting for its
+            # answer. This no is not about that email.
+            row = row.filter(success=False, params__tries=this_try)
         write_through_a_drop(row.update, success=success, params=params, detail=why)
 
     try:
@@ -513,10 +513,11 @@ def recaps_whose_email_is_missing() -> list[str]:
     One that nobody may open now (put away, approval taken back) is not missing.
     """
     from utils.abuse.models import AuditLogEntry
+    from utils.send_once import NOBODY_KNOWS
 
     entries = AuditLogEntry.objects.filter(
+        Q(success=False) | Q(detail=NOBODY_KNOWS),
         kind=RECAP_READY,
-        success=False,
         created_at__gte=timezone.now() - timedelta(days=2),
     ).order_by("pk")
     pks: dict[tuple[str, int], None] = {}

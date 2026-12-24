@@ -353,6 +353,8 @@ class Command(BaseCommand):
         if not_sent:
             # So the job that called this ends red. Nothing tries these again.
             raise CommandError(
-                "Did not go out to everybody. Start this again without --force, it "
-                "leaves out whoever got it: " + ", ".join(not_sent)
+                "Did not go out to everybody. Start this again within a day and "
+                "without --force, it leaves out whoever got it. After a day, look in "
+                "Resend who got it, and send the others the link by hand: "
+                + ", ".join(not_sent)
             )
