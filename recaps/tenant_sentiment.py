@@ -669,6 +669,7 @@ def get_or_refresh_tenant_sentiment(
                 ttl=max(60, int(max_age_hours) * 3600),
                 should_cache=lambda pair: pair[0] is not None,
                 domain="core_recaps",
+                share=False,
             )
         except Exception:
             return None, None

@@ -399,7 +399,9 @@ class TestDistributorReads(ClientAccessCase):
     @pytest.mark.asyncio
     async def test_live_now(self):
         def _open_all():
-            source = Source.objects.create(name="Clock-in", created_by=self.staff)
+            # The name a check-in writes. The board lists an open shift whatever
+            # its date, so this also holds just after midnight Pacific.
+            source = Source.objects.create(name="clock_in", created_by=self.staff)
             start = self.now - timedelta(minutes=30)
             for _store, _request, event, _point in self.demos:
                 em.Event.objects.filter(pk=event.pk).update(

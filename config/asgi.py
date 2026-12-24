@@ -32,7 +32,8 @@ READY_PATH = "/internal/ready"
 
 
 def load_first_request_code() -> None:
-    """Import the URL list and build its lookup table before the first request.
+    """Import the URL list, build its lookup table and prepare the names of
+    the known store chains before the first request.
 
     What is made here lives as long as the worker, so the garbage collector
     leaves it alone: scanning it is about a tenth of the load time, and later
@@ -41,6 +42,9 @@ def load_first_request_code() -> None:
     gc.disable()
     try:
         _ = get_resolver().reverse_dict
+        from recaps.chain_names import prepare
+
+        prepare()
         gc.freeze()
     finally:
         gc.enable()

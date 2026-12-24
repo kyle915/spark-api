@@ -31,10 +31,31 @@ logger = logging.getLogger(__name__)
 
 REPORT_CACHE_TTL_SECONDS = 300
 REPORT_STAMP_TTL_SECONDS = 5.0
+# How long a request waits, once, for another one that is already working out the
+# same answer. After that it does its own.
+CALCULATION_WAIT_SECONDS = 2.5
+# Whoever waits holds one of the few threads that every request on this server
+# shares, so only this many wait for the same answer. The rest do their own.
+MOST_WAITING = 2
 _STAMP_MEMO_MAX_ENTRIES = 256
 T = TypeVar("T")
 
 _LOCK = threading.Lock()
+
+
+class _Calculation:
+    """An answer that is being worked out while others may wait for it."""
+
+    __slots__ = ("at_work", "done", "waiting")
+
+    def __init__(self) -> None:
+        self.at_work: set[int] = set()  # the threads working it out
+        self.done = threading.Event()
+        self.waiting = 0
+
+
+_CALCULATIONS: dict[str, _Calculation] = {}
+_CALCULATIONS_LOCK = threading.Lock()
 _REPORT_MUTATION_EPOCH = 0
 _TENANT_MUTATION_EPOCH: dict[int, int] = {}
 _SIGNALS_CONNECTED = False
@@ -701,23 +722,79 @@ def cached_tenant_report(
     deepcopy_result: bool = True,
     should_cache: Callable[[T], bool] | None = None,
     domain: str = "all",
+    share: bool = True,
 ) -> T:
-    """Fetch a computed tenant report payload from cache or compute and store it."""
-    key = build_tenant_report_cache_key(query_name, tenant_id, params, domain=domain)
-    try:
-        hit = cache.get(key)
-    except Exception:  # noqa: BLE001
-        hit = None
-    if hit is not None:
-        return copy.deepcopy(hit) if deepcopy_result else hit
+    """Fetch a computed tenant report payload from cache or compute and store it.
 
-    result = compute_fn()
-    if should_cache is None or should_cache(result):
-        resolved_ttl = int(ttl(result) if callable(ttl) else ttl)
-        if resolved_ttl > 0:
-            try:
-                stored = copy.deepcopy(result) if deepcopy_result else result
-                cache.set(key, stored, resolved_ttl)
-            except Exception:  # noqa: BLE001
-                logger.debug("report_cache write skipped key=%s", key)
-    return result
+    Requests that ask for the same answer at the same moment wait for the one
+    that is already working it out. The key holds the brand, the parameters
+    and the stamp of the stored data, so what they are given is what they
+    would have worked out themselves. ``share=False`` is for reports that wait
+    on the AI service: those take longer than anyone would wait.
+    """
+    key = build_tenant_report_cache_key(query_name, tenant_id, params, domain=domain)
+
+    def held() -> T | None:
+        try:
+            hit = cache.get(key)
+        except Exception:  # noqa: BLE001
+            return None
+        return copy.deepcopy(hit) if deepcopy_result and hit is not None else hit
+
+    hit = held()
+    if hit is not None:
+        return hit
+
+    me = threading.get_ident()
+    mine: _Calculation | None = None
+    for waited in (False, True) if share else ():
+        with _CALCULATIONS_LOCK:
+            running = _CALCULATIONS.setdefault(key, _Calculation())
+            at_work = running.at_work
+            if me in at_work:
+                break
+            if waited or not at_work or running.waiting >= MOST_WAITING:
+                at_work.add(me)
+                mine = running
+                break
+            running.waiting += 1
+        finished = running.done.wait(CALCULATION_WAIT_SECONDS)
+        with _CALCULATIONS_LOCK:
+            running.waiting -= 1
+        hit = held()
+        if hit is not None:
+            return hit
+        if finished:
+            # That calculation failed, or gave an answer that may not be kept:
+            # everyone does their own.
+            break
+
+    kept = False
+    try:
+        if mine is not None:
+            # The last calculation may have ended between the look and the lock.
+            hit = held()
+            if hit is not None:
+                kept = True
+                return hit
+        result = compute_fn()
+        if should_cache is None or should_cache(result):
+            resolved_ttl = int(ttl(result) if callable(ttl) else ttl)
+            if resolved_ttl > 0:
+                try:
+                    stored = copy.deepcopy(result) if deepcopy_result else result
+                    cache.set(key, stored, resolved_ttl)
+                    kept = True
+                except Exception:  # noqa: BLE001
+                    logger.debug("report_cache write skipped key=%s", key)
+        return result
+    finally:
+        with _CALCULATIONS_LOCK:
+            if mine is not None:
+                mine.at_work.discard(me)
+            # Once the answer is stored, or nobody works on it any more, tell
+            # everyone who waits, whichever calculation they came for.
+            current = _CALCULATIONS.get(key)
+            if current is not None and (kept or not current.at_work):
+                del _CALCULATIONS[key]
+                current.done.set()

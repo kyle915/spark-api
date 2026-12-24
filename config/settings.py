@@ -290,8 +290,10 @@ DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 # Cloud Run connects over the local `/cloudsql/...` Unix socket, whereas
 # `psycopg_pool` requires explicit `putconn()` on every thread and can deplete
 # under cancelled ASGI streams or background daemon threads (`BaseConnection.__del__`
-# skips cleanup when `_pool` is set). If opted in explicitly, size `max_size=12`
-# so concurrent HTTP/2 Relay query bursts from a single tab do not hit PoolTimeout.
+# skips cleanup when `_pool` is set). The default `max_size=12` (per worker) is not
+# enough for the dashboard: measured with two workers, one person opening it holds
+# up to 30 connections at once and three people up to 77. Size it from a fresh
+# measurement, and against what the database allows across every server copy.
 if env.bool("DB_POOL_ENABLED", default=False):
     DATABASES["default"]["CONN_MAX_AGE"] = 0
     DATABASES["default"].setdefault("OPTIONS", {})["pool"] = {

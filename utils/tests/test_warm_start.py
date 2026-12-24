@@ -34,6 +34,7 @@ import config.asgi
 from django.conf import settings
 from django.db import connection
 from django.urls import get_resolver
+from recaps import chain_names
 
 def own_modules():
     root, skip = str(settings.BASE_DIR), "site-packages"
@@ -47,6 +48,7 @@ out = {
     "network": list(network),
     "database_opened": connection.connection is not None,
     "loaded": sorted(own_modules()),
+    "chain_names_ready": chain_names._compiled.cache_info().currsize == 1,
     "answers": {},
 }
 
@@ -140,6 +142,10 @@ class FreshWorkerTests(SimpleTestCase):
         for name in ("spark", "client", "ambassador", "mobile"):
             self.assertIn(f"config.schema_{name}", self.worker["loaded"])
         self.assertIn("config.urls", self.worker["loaded"])
+
+    def test_the_chain_names_are_ready_before_the_first_dashboard(self):
+        # Half a second of work that several requests of one open did at once.
+        self.assertTrue(self.worker["chain_names_ready"])
 
     def test_loading_needs_no_database_or_network(self):
         self.assertEqual(self.worker["network"], [])

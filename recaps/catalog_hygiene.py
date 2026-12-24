@@ -20,6 +20,7 @@ import re
 
 from events.market import case_place_word
 from events.retailer_aliases import (
+    StoreNames,
     alias_key,
     is_junk_name,
     resolve_store_name,
@@ -210,7 +211,27 @@ def clean_store_display_name(
     (e.g. ``"Liquors"``, ``"Liquor Store"``, ``"Store"``, ``"Unknown"``), so
     multi-candidate callers naturally fall back to the next recorded retailer
     or walk-in place.
+
+    A tenant's map (:class:`events.retailer_aliases.StoreNames`) remembers the
+    names it already cleaned: a report reads a few hundred stores thousands of
+    times. The map is made anew for each calculation.
     """
+    if not isinstance(aliases, StoreNames):
+        return _clean_store_display_name(raw, aliases, strip_store_number, address)
+    asked = (raw, strip_store_number, address if strip_store_number else "")
+    cleaned = aliases.cleaned.get(asked)
+    if cleaned is None:
+        cleaned = _clean_store_display_name(raw, aliases, strip_store_number, address)
+        aliases.cleaned[asked] = cleaned
+    return cleaned
+
+
+def _clean_store_display_name(
+    raw: str | None,
+    aliases: dict[str, str] | None,
+    strip_store_number: bool,
+    address: str | None,
+) -> str:
     from recaps.chain_names import chain_label, total_wine_name
 
     cleaned = " ".join((raw or "").split())

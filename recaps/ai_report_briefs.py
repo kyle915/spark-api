@@ -495,6 +495,7 @@ def generate_program_executive_brief(
         should_cache=lambda d: bool(d.get("ok")),
         deepcopy_result=False,
         domain="core_recaps",
+        share=False,
     )
 
 
@@ -689,6 +690,7 @@ def generate_shelf_merchandising_brief(
         should_cache=lambda d: bool(d.get("ok")),
         deepcopy_result=False,
         domain="shelf_readings",
+        share=False,
     )
 
 
@@ -1071,6 +1073,7 @@ def generate_retailer_pitch_note(
         should_cache=lambda d: bool(d.get("ok")),
         deepcopy_result=False,
         domain="core_recaps",
+        share=False,
     )
 
 
@@ -1450,4 +1453,5 @@ def generate_activation_plan_brief(
         should_cache=lambda d: bool(d.get("ok")),
         deepcopy_result=False,
         domain="core_recaps",
+        share=False,
     )
