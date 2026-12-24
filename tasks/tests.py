@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from asgiref.sync import async_to_sync
+from django.db import OperationalError
 from django.test import RequestFactory, override_settings
 
 from recaps import models
@@ -16,6 +17,7 @@ from tasks.views import (
     RECAP_EMAIL_WAITS,
     checkin_recap_finalize_view,
     recap_approved_notify_view,
+    try_recap_email_later,
 )
 from utils.mailer import SAME_MESSAGE_FOR
 
@@ -72,7 +74,9 @@ def test_garbage_retry_header_is_treated_as_first_attempt():
 # --- an email the mail provider did not take ---------------------------------
 
 
-def _email_task(body: dict, notify, *, approved: bool = True, portal: bool = False):
+def _email_task(
+    body: dict, notify, *, approved: bool = True, portal: bool = False, unreadable: bool = False
+):
     """One call of the task. Returns the answer, the emails tried and what was
     queued for later, as (body, seconds)."""
     request = RequestFactory().post(
@@ -93,6 +97,8 @@ def _email_task(body: dict, notify, *, approved: bool = True, portal: bool = Fal
     manager.select_related.return_value.get.return_value = SimpleNamespace(
         id=1443, approved=approved
     )
+    if unreadable:
+        manager.select_related.return_value.get.side_effect = OperationalError("away")
     with override_settings(CLOUD_TASKS_SECRET=SECRET), patch.object(
         model, "objects", manager
     ), patch("recaps.mutations._notify_recap_approved_to_rmm_or_clients", notify), patch(
@@ -144,6 +150,14 @@ def test_an_error_on_the_way_is_tried_again_too():
     assert [body["tries"] for _path, body, _wait in queued] == [1]
 
 
+@pytest.mark.parametrize("body, tries", [({}, 1), ({"tries": 2}, 3)])
+def test_a_recap_that_cannot_be_read_is_tried_again_too(body, tries):
+    """The queue's own three tries follow each other within a second."""
+    tried, queued = _email_task(body, AsyncMock(), unreadable=True)
+    assert tried == 0
+    assert [body["tries"] for _path, body, _wait in queued] == [tries]
+
+
 @pytest.mark.parametrize(
     "body, approved, portal, tried",
     [
@@ -172,10 +186,31 @@ def test_staff_hear_at_once_when_the_later_try_cannot_be_queued():
     with patch("utils.cloud_tasks.enqueue", return_value=False), patch(
         "tasks.views.logger"
     ) as log:
-        from tasks.views import _try_recap_email_later
-
-        _try_recap_email_later(1443, "custom", True, 0)
+        try_recap_email_later(1443, "custom", True, 0)
     assert log.error.called
+
+
+@pytest.mark.parametrize(
+    "others, says",
+    [
+        (["legacy recap=7", "custom recap=1443", "custom recap=8"], "legacy recap=7, custom recap=8."),
+        (["custom recap=1443"], "custom recap=1443, tries=5."),
+        ([f"custom recap={n}" for n in range(60)], "custom recap=49 and 10 more."),
+        # This recap is named whatever happens.
+        (OperationalError("away"), "custom recap=1443, tries=5."),
+    ],
+)
+def test_the_last_word_names_every_recap_in_the_same_trouble(others, says):
+    """Staff get one email an hour about this, however many recaps it is about."""
+    with patch(
+        "recaps.mutation_parts.notify.recaps_whose_email_is_missing", side_effect=[others]
+    ), patch("utils.cloud_tasks.enqueue") as queue, patch("tasks.views.logger") as log:
+        try_recap_email_later(1443, "custom", True, len(RECAP_EMAIL_WAITS))
+    queue.assert_not_called()
+    text, *values = log.error.call_args.args
+    message = text % tuple(values)
+    assert "custom recap=1443, tries=5." in message
+    assert message.endswith(says)
 
 
 @pytest.mark.parametrize("notify", [True, False])

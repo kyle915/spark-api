@@ -2,6 +2,8 @@
 import hashlib
 import logging
 import re
+import time
+from datetime import timedelta
 from typing import Any
 
 from asgiref.sync import sync_to_async
@@ -183,12 +185,27 @@ async def _kick_recap_approved_notify(
     enqueued = await sync_to_async(enqueue)(path, payload)
     if enqueued:
         return
-    # Production Cloud Tasks env is still unset. Approve used to spawn a
+    # The queue did not take it, or is not set up. Approve used to spawn a
     # daemon thread that died in Django ORM before mailer.send(). Send
     # inline so the client actually gets "recap is ready".
-    if not html_only:
-        await _ensure_recap_pdf_for_notify(recap)
-    await _notify_recap_approved_to_rmm_or_clients(recap, html_only=html_only)
+    try:
+        if not html_only:
+            await _ensure_recap_pdf_for_notify(recap)
+        outcome = await _notify_recap_approved_to_rmm_or_clients(
+            recap, html_only=html_only
+        )
+    except Exception:
+        logger.exception(
+            "Recap-approved email failed without the queue for %s recap=%s",
+            recap_kind,
+            recap.id,
+        )
+        outcome = False
+    if outcome is False:
+        # The queue may be back by now. If not, this tells staff.
+        from tasks.views import try_recap_email_later
+
+        await sync_to_async(try_recap_email_later)(recap.id, recap_kind, html_only, 0)
 
 
 def is_torch_portal_recap(recap: models.Recap | models.CustomRecap) -> bool:
@@ -479,6 +496,46 @@ def _send_recap_ready(
     return accepted
 
 
+def recaps_whose_email_is_missing() -> list[str]:
+    """The recaps of the last two days whose "your recap is ready" did not reach
+    everybody, oldest first, as "custom recap=418".
+
+    A recap that is stamped is done: whoever is left there is not to be emailed.
+    One that nobody may open now (put away, approval taken back) is not missing.
+    """
+    from utils.abuse.models import AuditLogEntry
+
+    entries = AuditLogEntry.objects.filter(
+        kind=RECAP_READY,
+        success=False,
+        created_at__gte=timezone.now() - timedelta(days=2),
+    ).order_by("pk")
+    pks: dict[tuple[str, int], None] = {}
+    for operation in entries.values_list("operation", flat=True):
+        model_name, pk, _person = operation.split(":")
+        pks[model_name, int(pk)] = None
+
+    missing = set()
+    for model in (models.Recap, models.CustomRecap):
+        open_recaps = model.objects.select_related(*_RECAP_APPROVED_SELECT_RELATED).filter(
+            pk__in=[pk for name, pk in pks if name == model.__name__],
+            client_notified_at__isnull=True,
+        )
+        missing |= {
+            (model.__name__, recap.pk)
+            for recap in open_recaps
+            if not put_away(recap) and (recap.approved or is_torch_portal_recap(recap))
+        }
+    kinds = {models.Recap.__name__: "legacy", models.CustomRecap.__name__: "custom"}
+    return [f"{kinds[name]} recap={pk}" for name, pk in pks if (name, pk) in missing]
+
+
+# How long one run may start new emails, in seconds. Without an answer from the mail
+# service each person costs a minute and a half, and the queue hangs up after ten
+# minutes: then nobody would queue the later try. The rest is left to that try.
+RECAP_EMAIL_RUN_SECONDS = 300
+
+
 async def _notify_recap_approved_to_rmm_or_clients(
     recap: models.Recap | models.CustomRecap,
     *,
@@ -516,7 +573,11 @@ async def _notify_recap_approved_to_rmm_or_clients(
     )
 
     delivered = missed = 0
-    for email, first_name in recipients:
+    started = time.monotonic()
+    for position, (email, first_name) in enumerate(recipients):
+        if time.monotonic() - started > RECAP_EMAIL_RUN_SECONDS:
+            missed += len(recipients) - position
+            break
         mailer = RecapApprovedNotificationMailer(
             recap=recap,
             to_emails=[email],

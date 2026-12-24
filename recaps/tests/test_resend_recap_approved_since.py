@@ -24,6 +24,7 @@ from recaps.mutation_parts.notify import (
     _kick_recap_approved_notify,
     _notify_recap_approved_to_rmm_or_clients,
     _thread_recap_approved_notify,
+    recaps_whose_email_is_missing,
 )
 from utils.abuse.models import AuditLogEntry
 from utils.mailer import SAME_MESSAGE_FOR
@@ -719,6 +720,7 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 return_value=(self.PEOPLE, None),
             ),
             mail_service() as mail,
+            pytest.raises(CommandError, match=f"without --force.*legacy #{recap.id}$"),
         ):
             mail.refuses = True
             call_command(
@@ -756,3 +758,125 @@ class TestResendRecapApprovedSince(JobsGraphQLTestCase):
                 force=True,
             )
         send.assert_not_called()
+
+    def test_every_recap_and_every_copy_is_an_email_of_its_own(self):
+        """The mail service takes a known key for an email that it already has:
+        whoever shares one with somebody else's recap would get nothing."""
+        now = timezone.now()
+        legacy = self._make_recap(approved=True, updated_at=now, name="One")
+        recaps: list[recap_models.Recap | recap_models.CustomRecap] = [
+            legacy,
+            self._make_recap(approved=True, updated_at=now, name="Two"),
+        ]
+        twin = self._make_custom(approved=True, updated_at=now, name="Same number")
+        recap_models.CustomRecap.objects.filter(pk=twin.pk).update(id=legacy.pk)
+        recaps.append(recap_models.CustomRecap.objects.get(pk=legacy.pk))
+        with mail_service() as mail:
+            for recap in recaps:
+                assert self._hand_over(recap) is True
+            assert len(mail.inbox) == len(set(mail.asked)) == 6
+            for _copy in range(2):
+                recap_models.Recap.objects.filter(pk=legacy.pk).update(client_notified_at=None)
+                assert self._hand_over(legacy, again=True) is True
+            assert len(mail.inbox) == len(set(mail.asked)) == 10
+
+    def test_the_command_sends_another_copy_when_staff_ask_for_one(self):
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Again")
+        with (
+            patch(
+                "recaps.mutation_parts.notify._collect_recap_approved_recipients",
+                return_value=(self.PEOPLE, None),
+            ),
+            mail_service() as mail,
+        ):
+            for asked, emails in (({}, 2), ({}, 2), ({"force": True}, 4)):
+                call_command(
+                    "resend_recap_approved_since",
+                    since=(timezone.now() - timedelta(days=2)).date().isoformat(),
+                    recap_id=recap.id,
+                    html_only=True,
+                    stdout=io.StringIO(),
+                    **asked,
+                )
+                assert len(mail.inbox) == emails
+
+    def test_a_silent_mail_service_does_not_use_up_the_time_of_the_queue(self):
+        """The queue hangs up after ten minutes, and then nothing is tried later."""
+        recap = self._make_recap(approved=True, updated_at=timezone.now(), name="Slow")
+        people = [(f"p{n}@client.com", "P") for n in range(9)]
+        clock = [0.0]
+
+        def slow(answer):
+            def send():
+                clock[0] += 94
+                if answer is None:
+                    raise TimeoutError
+                return answer
+
+            return send
+
+        with patch(
+            "recaps.mutation_parts.notify.time.monotonic", side_effect=lambda: clock[0]
+        ):
+            first = self._notify(recap, recipients=people, send=slow(None))
+            assert first.call_count == 4
+            assert recap.client_notified_at is None
+            clock[0] = 0
+            # Slow, but it answers: whoever is left is emailed by the next run.
+            assert self._notify(recap, recipients=people, send=slow(True)).call_count == 4
+            assert recap.client_notified_at is None
+            clock[0] = 0
+            assert self._notify(recap, recipients=people, send=slow(True)).call_count == 4
+            assert recap.client_notified_at is None
+            clock[0] = 0
+            assert self._notify(recap, recipients=people, send=slow(True)).call_count == 1
+            assert recap.client_notified_at is not None
+
+    @pytest.mark.parametrize("pdf_breaks", [True, False])
+    def test_without_the_queue_a_missed_email_is_still_tried_later(self, pdf_breaks):
+        recap = self._make_custom(approved=True, updated_at=timezone.now(), name="No queue")
+        recap = recap_models.CustomRecap.objects.get(pk=recap.pk)
+        with (
+            patch("recaps.mutation_parts.notify.enqueue", return_value=False),
+            patch("utils.cloud_tasks.enqueue", return_value=True) as later,
+            patch(
+                "recaps.mutation_parts.notify._ensure_recap_pdf_for_notify",
+                AsyncMock(side_effect=RuntimeError("no memory") if pdf_breaks else None),
+            ),
+            patch(
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now",
+                return_value=False,
+            ),
+        ):
+            async_to_sync(_kick_recap_approved_notify)(recap, "custom")
+        path, body = later.call_args.args
+        assert path == "/api/tasks/recap-approved-notify"
+        assert body == {
+            "recap_id": recap.pk, "recap_kind": "custom", "html_only": False, "tries": 1,
+        }
+        assert later.call_args.kwargs == {"schedule_delay_seconds": 600}
+
+    def test_the_list_of_recaps_whose_email_is_missing(self):
+        now = timezone.now()
+        make = {"legacy": self._make_recap, "custom": self._make_custom}
+        recaps = {
+            name: make[kind](approved=True, updated_at=now, name=name)
+            for name, kind in [
+                ("refused", "legacy"), ("refused too", "custom"), ("taken back", "legacy"),
+                ("sent later", "custom"), ("long ago", "legacy"),
+            ]
+        }
+        with mail_service() as mail:
+            mail.refuses = True
+            for recap in recaps.values():
+                assert self._hand_over(recap) is False
+            mail.refuses = False
+            assert self._hand_over(recaps["sent later"]) is True
+        recap_models.Recap.objects.filter(pk=recaps["taken back"].pk).update(approved=False)
+        AuditLogEntry.objects.filter(
+            operation__startswith=f"Recap:{recaps['long ago'].pk}:"
+        ).update(created_at=now - timedelta(days=3))
+        assert recaps_whose_email_is_missing() == [
+            f"legacy recap={recaps['refused'].pk}",
+            f"custom recap={recaps['refused too'].pk}",
+        ]

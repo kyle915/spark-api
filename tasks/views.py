@@ -73,7 +73,34 @@ def _recap_email_tries(body: dict) -> int:
     return tries if isinstance(tries, int) and not isinstance(tries, bool) and tries > 0 else 0
 
 
-def _try_recap_email_later(recap_id: int, recap_kind: str, html_only: bool, tries: int) -> None:
+def _other_missing_recaps(recap_kind: str, recap_id: int) -> str:
+    """The other recaps in the same trouble, for the message to staff.
+
+    Staff get one email an hour about one kind of error, and recaps that were
+    approved together also run out of tries together. So the first message names
+    them all.
+    """
+    from recaps.mutation_parts.notify import recaps_whose_email_is_missing
+
+    try:
+        others = [
+            name
+            for name in recaps_whose_email_is_missing()
+            if name != f"{recap_kind} recap={recap_id}"
+        ]
+    except Exception:  # noqa: BLE001 — this recap must be named whatever happens
+        logger.warning("Could not list the other recaps without their email", exc_info=True)
+        return ""
+    if not others:
+        return ""
+    more = f" and {len(others) - 50} more" if len(others) > 50 else ""
+    return (
+        " These did not reach everybody so far either (Spark still tries the newer "
+        f"ones itself): {', '.join(others[:50])}{more}."
+    )
+
+
+def try_recap_email_later(recap_id: int, recap_kind: str, html_only: bool, tries: int) -> None:
     """Queue this one recap again, or tell staff when it was tried often enough."""
     from utils.cloud_tasks import enqueue
 
@@ -98,10 +125,11 @@ def _try_recap_email_later(recap_id: int, recap_kind: str, html_only: bool, trie
     logger.error(
         "The email that a recap is ready did not go out to everybody, and Spark "
         "will not try it again. Look in Resend who got it, and send the others "
-        "the link by hand: %s recap=%s, tries=%s",
+        "the link by hand: %s recap=%s, tries=%s.%s",
         recap_kind,
         recap_id,
         tries + 1,
+        _other_missing_recaps(recap_kind, recap_id),
     )
 
 
@@ -173,6 +201,7 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse({"ok": False, "error": "bad-payload"}, status=200)
 
     model = models.CustomRecap if recap_kind == "custom" else models.Recap
+    tries = _recap_email_tries(body)
 
     try:
         # Same select_related the approve flow re-fetches with so the notify
@@ -193,6 +222,13 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
             ).get,
             id=recap_id,
         )
+        # Staff may have taken the approval back while this waited. Only a portal
+        # recap goes to its people before it is approved.
+        taken_back = (
+            tries > 0
+            and not recap.approved
+            and not await run_offthread(is_torch_portal_recap, recap)
+        )
     except model.DoesNotExist:
         # The recap vanished between enqueue and handling — nothing to do, and
         # retrying won't help. 200 so the task is acked and not re-sent.
@@ -200,13 +236,14 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
             "recap-approved-notify: %s id=%s not found.", recap_kind, recap_id
         )
         return JsonResponse({"ok": False, "error": "not-found"}, status=200)
-
-    tries = _recap_email_tries(body)
-    if tries and not recap.approved:
-        # Staff took the approval back while this waited. Only a portal recap
-        # goes to its people before it is approved.
-        if not await run_offthread(is_torch_portal_recap, recap):
-            return JsonResponse({"ok": True})
+    except Exception:  # noqa: BLE001 — the queue's own retries are over within a second
+        logger.exception(
+            "recap-approved-notify could not read %s recap=%s", recap_kind, recap_id
+        )
+        await run_offthread(try_recap_email_later, recap_id, recap_kind, html_only, tries)
+        return JsonResponse({"ok": True})
+    if taken_back:
+        return JsonResponse({"ok": True})
 
     try:
         # Put away since it was queued: no email, so no PDF either.
@@ -222,7 +259,7 @@ async def recap_approved_notify_view(request: HttpRequest) -> HttpResponse:
         )
         outcome = False
     if outcome is False:
-        await run_offthread(_try_recap_email_later, recap_id, recap_kind, html_only, tries)
+        await run_offthread(try_recap_email_later, recap_id, recap_kind, html_only, tries)
 
     # Always 200 after attempting the (best-effort, deduped) notify so Cloud
     # Tasks acks the task and does not retry / re-send duplicate emails.

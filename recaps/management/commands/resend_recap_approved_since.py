@@ -295,7 +295,7 @@ class Command(BaseCommand):
         send_batch = send_rows[:limit] if limit else send_rows
 
         sent = 0
-        failed = 0
+        not_sent: list[str] = []
         marked_gb = 0
         marked_sent = 0
         last_id = 0
@@ -322,12 +322,12 @@ class Command(BaseCommand):
                             recap.id, recap_kind, html_only=html_only, **asked
                         )
                         if outcome is False:
-                            failed += 1
+                            not_sent.append(f"{recap_kind} #{recap.id}")
                         else:
                             sent += 1
                         last_id = recap.id
                     except Exception:
-                        failed += 1
+                        not_sent.append(f"{recap_kind} #{recap.id}")
                         last_id = recap.id
                         logger.exception(
                             "resend_recap_approved_since failed for %s #%s",
@@ -341,7 +341,7 @@ class Command(BaseCommand):
             f"girl_beer={len(gb_rows)} girl_beer_unmarked={len(gb_to_stamp)} "
             f"already_notified={len(already_rows)} "
             f"force_cleared={force_cleared} "
-            f"sent={sent} failed={failed} marked_gb={marked_gb} "
+            f"sent={sent} failed={len(not_sent)} marked_gb={marked_gb} "
             f"marked_sent={marked_sent} last_id={last_id} "
             f"dry_run={dry_run} html_only={html_only} force={force} "
             f"mark_girl_beer={mark_girl_beer} mark_notified={mark_notified} "
@@ -350,3 +350,9 @@ class Command(BaseCommand):
         )
         self.stdout.write(self.style.SUCCESS(summary))
         logger.info("resend_recap_approved_since %s", summary)
+        if not_sent:
+            # So the job that called this ends red. Nothing tries these again.
+            raise CommandError(
+                "Did not go out to everybody. Start this again without --force, it "
+                "leaves out whoever got it: " + ", ".join(not_sent)
+            )
