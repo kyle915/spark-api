@@ -11,6 +11,7 @@ tenantId intersects to empty), while an admin keeps the cross-tenant probe used
 by the InviteBAModal.
 """
 
+import base64
 from datetime import datetime, time, timedelta
 
 import pytest
@@ -26,8 +27,10 @@ User = get_user_model()
 
 
 BOOKED_QUERY = """
-query Booked($onDate: String!, $tenantId: ID) {
-  ambassadorsBookedOnDate(onDate: $onDate, tenantId: $tenantId)
+query Booked($onDate: String!, $tenantId: ID, $exceptEventId: ID) {
+  ambassadorsBookedOnDate(
+    onDate: $onDate, tenantId: $tenantId, exceptEventId: $exceptEventId
+  )
 }
 """
 
@@ -162,3 +165,33 @@ class TestBookedOnDateIsolationGraphQL(AmbassadorsGraphQLTestCase):
         )
         assert result.errors is None
         assert set(result.data["ambassadorsBookedOnDate"]) == that_day
+
+    @pytest.mark.asyncio
+    async def test_the_shift_that_is_being_staffed_is_not_another_shift(self):
+        """Somebody with only an offer for it has no other shift that day."""
+        user = await self._admin_user("bk-ex", "bkex@test.com")
+        offered = await self._booked_ambassador("bk-off", "bkoff@test.com", self.tenant)
+        elsewhere = await self._booked_ambassador("bk-else", "bkelse@test.com", self.tenant)
+        offer = a_models.AmbassadorEvent.objects.filter(ambassador=offered)
+        await offer.aupdate(is_approved=False)
+        this_shift = await offer.values_list("event_id", flat=True).aget()
+        # On both shifts: the other one still counts.
+        await a_models.AmbassadorEvent.objects.acreate(
+            ambassador=elsewhere, event_id=this_shift, tenant=self.tenant,
+            is_approved=True, created_by=await sync_to_async(self.get_system_user)(),
+        )
+        global_id = base64.b64encode(f"EventType:{this_shift}".encode()).decode()
+        everybody = {str(offered.id), str(elsewhere.id)}
+        for left_out, expected in [
+            (None, everybody),
+            (str(this_shift), {str(elsewhere.id)}),
+            (global_id, {str(elsewhere.id)}),
+        ]:
+            result = await self._execute_mutation(
+                BOOKED_QUERY,
+                {"onDate": self.on_date, "exceptEventId": left_out},
+                self.endpoint_path,
+                user=user,
+            )
+            assert result.errors is None
+            assert set(result.data["ambassadorsBookedOnDate"]) == expected
