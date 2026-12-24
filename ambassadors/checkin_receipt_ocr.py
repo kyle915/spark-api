@@ -55,6 +55,7 @@ from recaps.recap_location import (
     chain_in_text,
     is_house_number,
     parse_address_geo,
+    printed_state,
     same_street_address,
     street_in_text,
     title_store_text,
@@ -1047,7 +1048,9 @@ def check_store_mismatch(
         or title_store_text(event_name)
     )
     s_chain, s_num_in_name = chain_in_text(shift_store_name, index)
-    if is_house_number(s_num_in_name, shift_store_name, s_address):
+    if not (event_retailer or req_retailer) and is_house_number(
+        s_num_in_name, shift_store_name, s_address
+    ):
         s_num_in_name = ""
     if not s_chain and shift_store_name:
         s_chain = index.canonical(shift_store_name)
@@ -1086,7 +1089,7 @@ def check_store_mismatch(
     s_state = parse_address_geo(s_address).state_code or getattr(
         getattr(event, "state", None), "code", ""
     )
-    r_state = reading.get("state_code") or parse_address_geo(r_address).state_code
+    r_state = printed_state(reading.get("state_code"), r_address)
     if not (r_state and s_state and r_state != s_state) and street_in_text(
         r_address, s_address, event_name
     ):

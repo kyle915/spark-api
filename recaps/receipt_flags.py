@@ -528,6 +528,7 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
         _miles,
         chain_in_text,
         parse_address_geo,
+        printed_state,
         same_street_address,
         same_town,
         street_in_text,
@@ -556,7 +557,7 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
         }
         if any(same_street_address(r.address, addr) for addr in known_addresses):
             continue
-        receipt_state = r.state_code or parse_address_geo(r.address).state_code
+        receipt_state = printed_state(r.state_code, r.address)
         other_state = bool(receipt_state and event_state and receipt_state != event_state)
         if not (other_chain or other_state) and street_in_text(
             r.address, *known_addresses, store.title

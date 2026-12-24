@@ -985,9 +985,26 @@ def test_street_in_text(address, text, found):
         ("903", "Total Wine Store 903 Northlake", "910 Northlake Blvd", False),
         ("903", "Total Wine No. 903 Northlake", "910 Northlake Blvd", False),
         ("903", "Total Wine 903", "910 Northlake Blvd", False),
+        # The store number and the house number can be the same.
+        ("412", "10/20/2026 - 412 Main St, Fairview (Kroger #412)", "412 Main St, Fairview", False),
         ("903", "Total Wine 903 Northlake", "", False),
         ("", "Total Wine", "910 Northlake Blvd", False),
     ],
 )
 def test_is_house_number(number, title, address, street_number):
     assert recap_location.is_house_number(number, title, address) is street_number
+
+
+@pytest.mark.parametrize(
+    "state,address,found",
+    [
+        ("GA", "1227 Rockbridge Rd, Millbrook, AL 35004", "GA"),
+        ("", "1227 Rockbridge Rd, Millbrook, AL 35004", "AL"),
+        ("", "1227 Rockbridge Rd Millbrook AL 35004", "AL"),
+        ("", "1227 ROCKBRIDGE CT", ""),
+        ("", "", ""),
+        (None, None, ""),
+    ],
+)
+def test_printed_state(state, address, found):
+    assert recap_location.printed_state(state, address) == found

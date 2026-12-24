@@ -841,20 +841,25 @@ def street_in_text(address: str | None, *texts: str | None) -> bool:
     return False
 
 
+def printed_state(state_code: str | None, address: str | None) -> str:
+    """A receipt's state: as read, or else from its address when that goes past
+    the street. The "CT" of "1227 ROCKBRIDGE CT" is not Connecticut."""
+    if state_code or not re.search(r",|\s\d{5}\b", address or ""):
+        return state_code or ""
+    return parse_address_geo(address).state_code
+
+
 def is_house_number(number: str, text: str | None, address: str | None) -> bool:
     """True when ``number``, read from ``text`` as a store number, may as well be
     a street number: "King Soopers 1950 chestnut", at 1920 Chestnut Place. A
     marked number ("#903", "Store 903") is a store number."""
     here = street_key(address)
-    if not number or here is None:
+    marked = {m.group(1) for m in _MARKED_NUMBER_RE.finditer(text or "")}
+    if not number or here is None or number in marked:
         return False
     for part in re.split(r"[()·,]|\s-\s", text or ""):
         found = re.search(rf"(?<![\w#/-])0*{re.escape(number)}(?=\s+[^\W_])", part)
-        if not found or _NOT_A_HOUSE_NUMBER_RE.search(part[: found.start()]) or re.search(
-            r"\bstore\W*$", part[: found.start()], re.I
-        ):
-            continue
-        there = street_key(part[found.start() :])
+        there = street_key(part[found.start() :]) if found else None
         if there and there.name == here.name and abs(int(there.number) - int(here.number)) < 100:
             return True
     return False
