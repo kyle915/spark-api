@@ -14,6 +14,7 @@ Approved-only, strictly tenant-scoped, ZERO BA PII and ZERO shopper PII.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date
 
 from django.conf import settings
@@ -58,7 +59,6 @@ def _bi_rate_limit_429(retry_after: int) -> JsonResponse:
 def _check_bi_export_rate_limit(request: HttpRequest) -> HttpResponse | None:
     """Enforce per-IP and per-token rate limits on BI CSV exports."""
     import hashlib
-    import time
 
     if not getattr(settings, "ABUSE_GUARDRAILS_ENABLED", True):
         return None

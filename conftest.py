@@ -5,6 +5,9 @@ Must run before any import that loads config.settings, so that env.db()
 in settings uses TEST_DATABASE_URL (postgres:///spark_tests) for the test run.
 """
 import os
+import time
+from contextlib import ExitStack
+from unittest import mock
 
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or "postgres:///spark_tests"
 
@@ -63,3 +66,42 @@ def _legal_gate_off_by_default(settings):
     # Tests read what a job answers; utils/tests/test_job_answers.py turns it on.
     settings.JOB_ANSWERS_PRIVATE = False
     yield
+
+
+class _HeldClock:
+    """The ``time`` module, with ``time()`` standing still."""
+
+    def __init__(self):
+        self.now = time.time()
+
+    def time(self) -> float:
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+# Everything that counts requests: the limiter, and the counters that take over
+# from it while the database is away.
+_REQUEST_COUNTERS = (
+    "utils.abuse.limiter",
+    "utils.abuse.middleware",
+    "billing.views",
+    "receipts.views",
+    "recaps.bi_export_views",
+    "recaps.report_views",
+    "recaps.share_views",
+)
+
+
+@pytest.fixture(autouse=True)
+def _request_limits_count_in_one_block():
+    """A request limit counts in fixed blocks of clock time (a minute, an hour).
+    When a block ended while a test ran, the count began again at zero and the
+    test failed. Hold the counters' clock for each test. A test about the end of
+    a block passes ``now=`` or puts its own clock in ``utils.abuse.limiter.time``."""
+    clock = _HeldClock()
+    with ExitStack() as held:
+        for counter in _REQUEST_COUNTERS:
+            held.enter_context(mock.patch(f"{counter}.time", clock))
+        yield

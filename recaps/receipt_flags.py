@@ -176,6 +176,8 @@ class EventStore:
         address: str = "",
         addresses: tuple[str, ...] = (),
         point: tuple[float, float] | None = None,
+        title: str = "",
+        number_is_sure: bool = True,
     ):
         self.chain = chain
         self.store_number = store_number
@@ -184,6 +186,9 @@ class EventStore:
         self.address = address
         self.addresses = addresses or ((address,) if address else ())
         self.point = point
+        self.title = title
+        # False for a number in the title that may be the house number.
+        self.number_is_sure = number_is_sure
 
     def all_addresses(self) -> tuple[str, ...]:
         seen: list[str] = []
@@ -251,15 +256,15 @@ def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] 
     (zero external network calls). Used only to avoid flagging adjacent
     postal-suburb aliases such as Stone Mountain vs Mountain Park, GA."""
     from events.models import AccountListEntry, EventMapPoint, RequestMapPoint
-    from recaps.recap_location import _coords
+    from recaps.recap_location import _coords, town_name
 
-    norm = _norm_city(city)
-    if not norm:
+    printed, city = (city or "").strip(), town_name(city)
+    if not city:
         return None
     st = (state_code or "").strip().upper()
 
     acct_qs = AccountListEntry.objects.filter(
-        city__iexact=city.strip(),
+        Q(city__iexact=city) | Q(city__iexact=printed),
         position_status__in=(
             AccountListEntry.POSITION_OK,
             AccountListEntry.POSITION_PROVIDED,
@@ -274,10 +279,10 @@ def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] 
         return _coords(acct_row)
 
     emp_qs = EventMapPoint.objects.filter(
+        Q(event__location__name__iexact=city) | Q(event__location__name__iexact=printed),
         status=EventMapPoint.STATUS_OK,
         lat__isnull=False,
         lng__isnull=False,
-        event__location__name__iexact=city.strip(),
     )
     if st:
         emp_qs = emp_qs.filter(
@@ -291,28 +296,41 @@ def _city_point_from_db(city: str, state_code: str = "") -> tuple[float, float] 
         status=RequestMapPoint.STATUS_OK,
         lat__isnull=False,
         lng__isnull=False,
-        resolved_address__icontains=city.strip(),
+        resolved_address__icontains=city,
     )
     if st:
         rmp_qs = rmp_qs.filter(resolved_address__icontains=f", {st}")
     for lat, lng, resolved in rmp_qs.values_list("lat", "lng", "resolved_address")[:5]:
-        if _locality_in_address(norm, resolved) and _coords((lat, lng)):
+        if _locality_in_address(city, resolved) and _coords((lat, lng)):
             return _coords((lat, lng))
     return None
 
 
-def _locality_in_address(norm_city: str, address: str) -> bool:
-    if not norm_city or not address:
+def _locality_in_address(city: str, address: str) -> bool:
+    """True when a part of the address starts with that town. With more words
+    after it than a state and a ZIP, the town must be spelled the same:
+    "Westlake" is not in "West Lake Hills"."""
+    from recaps.recap_location import same_town, state_code_of, town_name
+
+    def plain(text: str) -> str:
+        return " ".join(town_name(text).lower().replace(".", " ").split())
+
+    if not plain(city) or not address:
         return False
-    parts = [" ".join(seg.lower().replace(".", " ").split()) for seg in address.split(",")]
-    for seg in parts:
-        if seg == norm_city or seg.startswith(f"{norm_city} "):
-            return True
+    for seg in address.split(","):
+        words = seg.split()
+        for n in range(1, len(words) + 1):
+            town = " ".join(words[:n])
+            if plain(town) == plain(city) or (
+                same_town(town, city)
+                and all(w[:5].isdigit() or state_code_of(w) for w in words[n:])
+            ):
+                return True
     return False
 
 
 def event_store_of(recap) -> EventStore:
-    from recaps.recap_location import chain_in_text, current_values
+    from recaps.recap_location import chain_in_text, current_values, is_house_number
 
     try:
         cur = current_values(recap)
@@ -321,23 +339,28 @@ def event_store_of(recap) -> EventStore:
     event = recap.event
     retailer = getattr(cur, "retailer", "") or ""
     chain, number = chain_in_text(retailer) if retailer else ("", "")
+    from_title = not number
     if not chain or not number:
         e_chain, e_number = chain_in_text(getattr(event, "name", "") or "", builtin_only=True)
         chain = chain or e_chain
         number = number or e_number
-    store_number = (getattr(cur, "store_number", "") or "").strip().lstrip("0") or number
+    own_number = (getattr(cur, "store_number", "") or "").strip().lstrip("0")
     point, addresses = _event_point_and_addresses(event)
     primary_address = (getattr(event, "address", "") or "").strip() or (
         addresses[0] if addresses else ""
     )
+    title = getattr(event, "name", "") or ""
     return EventStore(
         chain=chain or retailer,
-        store_number=store_number,
+        store_number=own_number or number,
         city=getattr(cur, "city", "") or "",
         state_code=getattr(cur, "state_code", "") or "",
         address=primary_address,
         addresses=addresses,
         point=point,
+        title=title,
+        number_is_sure=bool(own_number)
+        or not (from_title and is_house_number(number, title, primary_address)),
     )
 
 
@@ -500,15 +523,20 @@ def _parse_day(text: str) -> date | None:
         return None
 
 
-def _norm_city(city: str) -> str:
-    return " ".join((city or "").lower().replace(".", " ").split())
-
-
 def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> list[dict]:
-    from recaps.recap_location import _miles, chain_in_text, same_street_address
+    from recaps.recap_location import (
+        _miles,
+        chain_in_text,
+        parse_address_geo,
+        printed_state,
+        same_street_address,
+        same_town,
+        street_in_text,
+    )
 
     store = store or event_store_of(recap)
     known_addresses = store.all_addresses()
+    event_state = store.state_code or parse_address_geo(store.address).state_code
     event_point = store.point
     event_city_point_looked_up = False
     flags = []
@@ -527,9 +555,20 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
             "receiptCity": r.city,
             "eventCity": store.city,
         }
-        if r.address and any(same_street_address(r.address, addr) for addr in known_addresses):
+        if any(same_street_address(r.address, addr) for addr in known_addresses):
             continue
-        if r.store_number and store.store_number and r.store_number != store.store_number:
+        receipt_state = printed_state(r.state_code, r.address)
+        other_state = bool(receipt_state and event_state and receipt_state != event_state)
+        if not (other_chain or other_state) and street_in_text(
+            r.address, *known_addresses, store.title
+        ):
+            continue
+        if (
+            r.store_number
+            and store.store_number
+            and store.number_is_sure
+            and r.store_number != store.store_number
+        ):
             flags.append(
                 _flag(
                     "store_mismatch",
@@ -545,12 +584,11 @@ def store_mismatch_flags(recap, readings, store: EventStore | None = None) -> li
             )
             continue
         if (
-            r.city and store.city and _norm_city(r.city) != _norm_city(store.city)
+            r.city and store.city and not same_town(r.city, store.city)
             and not (r.store_number and r.store_number == store.store_number)
         ):
-            norm_r_city = _norm_city(r.city)
             if not other_chain and any(
-                _locality_in_address(norm_r_city, addr) for addr in known_addresses
+                _locality_in_address(r.city, addr) for addr in known_addresses
             ):
                 continue
             if not other_chain:
