@@ -89,6 +89,48 @@ def test_audience_isolation_and_route_aware_boost():
     assert route_hits[0].route_path == "/demo-costs"
 
 
+def test_only_staff_are_told_how_to_approve_a_recap():
+    docs = {d["id"]: d for d in BUILTIN_HELP_DOCS}
+    assert len(docs) == len(BUILTIN_HELP_DOCS), "two built-in docs share an id"
+
+    # Everyone reads this one: read, filter, share and leave feedback.
+    shared = docs["builtin:recaps"]
+    assert shared["audience"] == "all"
+    body = shared["body"].lower()
+    for can_do in ("read", "filter", "share", "leave feedback"):
+        assert can_do in body
+    assert "brand clients have nothing to approve or sign off" in body
+    assert "approve" not in shared["tags"]
+
+    staff_only = docs["builtin:admin-recap-approvals"]
+    assert staff_only["audience"] == "admin"
+    assert "a to approve" in staff_only["body"]
+    assert "Needs review" in staff_only["body"]
+
+    # No article a client can read says how to approve a recap.
+    how_to = ("a to approve", "review, and approve", "needs review", "approve recaps")
+    for doc in BUILTIN_HELP_DOCS:
+        if doc["audience"] == "admin":
+            continue
+        words = f"{doc['title']} {doc['body']}".lower()
+        assert not [w for w in how_to if w in words], doc["id"]
+
+    # Activation requests still wait on the client.
+    assert "/my-approvals" in docs["builtin:requests-approvals"]["body"]
+
+    for question in ("How do I approve a recap?", "Do I need to approve recaps?"):
+        client_hits, _ = search_help_knowledge(
+            question, is_admin=False, use_embeddings=False
+        )
+        assert client_hits[0].doc_id == "builtin:recaps"
+        assert "builtin:admin-recap-approvals" not in {h.doc_id for h in client_hits}
+
+        staff_hits, _ = search_help_knowledge(
+            question, is_admin=True, use_embeddings=False
+        )
+        assert staff_hits[0].doc_id == "builtin:admin-recap-approvals"
+
+
 def test_blocks_internal_ignite_financials_and_processes_for_everyone():
     restricted_prompts = (
         "How do Wingspan payments and BA payroll hours work?",
