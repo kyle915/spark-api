@@ -781,10 +781,41 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
                 f"{self.now.astimezone(UTC) - timedelta(minutes=2):%Y-%m-%dT%H:%M:%SZ}"
             }
             assert shift_sms.quo_says_opted_out("+17755550101")
-            # Never "no" when it was not read to the end: the text is held.
-            pages["two"] = ([old], "two")
-            with pytest.raises(shift_sms.QuoSendError):
-                shift_sms.quo_says_opted_out("+17755550101")
+
+    @pytest.mark.parametrize("last", ["the same page again", "an empty page"])
+    def test_a_conversation_ends_when_quo_has_nothing_new(self, last):
+        """Quo does not say that the last page comes without a token. If it always
+        gave one, nobody would get a text any more."""
+        from ambassadors import shift_sms
+
+        stop = {"id": "m1", "direction": "incoming", "text": "STOP", "createdAt": "2026-11-10"}
+        after = [stop] if last == "the same page again" else []
+        answers = [{"data": [stop], "nextPageToken": "x"}, {"data": after, "nextPageToken": "x"}]
+        with (
+            patch("ambassadors.shift_sms._from_number_id", return_value="PN1"),
+            patch("ambassadors.shift_sms._quo_get", side_effect=answers) as asked,
+        ):
+            assert shift_sms.quo_says_opted_out("+17755550101")
+        assert asked.call_count == 2
+
+    def test_a_conversation_without_an_end_holds_the_text_and_tells_staff(self, caplog):
+        """Never "no STOP" when it was not read to the end."""
+        from ambassadors import shift_sms
+
+        pages = (
+            {"data": [{"id": f"m{n}", "direction": "outgoing"}], "nextPageToken": f"p{n}"}
+            for n in range(1000)
+        )
+        with (
+            patch("ambassadors.shift_sms._from_number_id", return_value="PN1"),
+            patch("ambassadors.shift_sms._quo_get", side_effect=pages) as asked,
+            pytest.raises(shift_sms.QuoSendError),
+        ):
+            shift_sms.quo_says_opted_out("+17755550101")
+        assert asked.call_count == shift_sms.MAX_PAGES
+        told = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert len(told) == 1
+        assert "7755550101" not in told[0]
 
     @override_settings(**LIVE)
     def test_staff_hear_when_a_text_is_given_up_on(self, caplog):

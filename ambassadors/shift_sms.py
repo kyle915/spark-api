@@ -257,19 +257,26 @@ def opted_out_in_replies(messages: list[dict]) -> bool:
 
 def _conversation(to: str, since: datetime | None = None) -> list[dict]:
     """Every message between us and ``to`` (from ``since`` on). Quo gives 100 at
-    a time and does not say whether the newest come first, so all are read.
+    a time and does not say whether the newest come first, so all are read. The
+    end is a page without a token, or one with nothing new on it.
     Raises when Quo can't be read to the end."""
     query = [("phoneNumberId", _from_number_id()), ("participants", to), ("maxResults", "100")]
     if since is not None:
         query.append(("createdAfter", since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")))
     messages: list[dict] = []
+    seen: set[str] = set()
     page: list[tuple[str, str]] = []
     for _ in range(MAX_PAGES):
         data = _quo_get("/v1/messages", query + page)
-        messages += data.get("data") or []
-        if not data.get("nextPageToken"):
+        named = {str(m.get("id") or m): m for m in data.get("data") or []}
+        new = [m for name, m in named.items() if name not in seen]
+        messages += new
+        seen.update(named)
+        if not new or not data.get("nextPageToken"):
             return messages
         page = [("pageToken", str(data["nextPageToken"]))]
+    # In the log for staff: the text is held, and will be on every later run.
+    logger.error("A Quo conversation has no end after %s pages, so a text is held.", MAX_PAGES)
     raise QuoSendError(f"More than {MAX_PAGES} pages of messages in one Quo conversation")
 
 

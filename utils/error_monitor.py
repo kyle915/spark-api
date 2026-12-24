@@ -38,8 +38,9 @@ ALERT_MIN_INTERVAL = timedelta(hours=1)
 # A scheduled job that fails would fail again on each run, so staff hear once a
 # day. Its view logs the exception first and then answers 500: the 500 is the
 # one that emails, for every job alike. Any other error logged while the job
-# runs shares that one email, and keeps its own row with the details.
-JOB_ALERT_INTERVAL = timedelta(days=1)
+# runs shares that one email, and keeps its own row with the details. A little
+# less than a day: tomorrow's run may fail some seconds earlier than today's.
+JOB_ALERT_INTERVAL = timedelta(hours=23)
 _JOB_PATH = "/internal/cron/"
 # The job this code runs in, if any. ``digest.urls`` sets it.
 current_job: ContextVar[str | None] = ContextVar("current_job", default=None)

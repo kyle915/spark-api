@@ -101,7 +101,7 @@ Nobody can tell then whether the email went out, so the next run sends it again 
 
 - A reminder or a late-shift email whose words changed in between (the shift moved, the store was corrected) goes out as a new email.
 - A report counts as the same one whatever it says. When its numbers changed, the mail service refuses the second copy, and staff get an error that names the report and asks them to look in Resend.
-- After a day a report is not sent again. Every start of the job then fails and names the brand. Look in Resend whether the report arrived, and send it by hand if it did not.
+- After a day a report is not sent again. Every start of the job then fails and names the brand. Look in Resend whether the report arrived. If it did not, start the job by hand with `tenant`, `only_email` and `dry_run=false`. The job goes on failing until the next week starts.
 
 ## GitHub's schedules
 
