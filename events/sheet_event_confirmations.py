@@ -77,6 +77,9 @@ DEFAULT_TIMEZONE_NAME = "America/Los_Angeles"
 
 STATUS_QUEUED = "Queued"
 STATUS_SENT = "Sent"
+# The mail service did not answer. Starts with "Sent", so the row is not mailed
+# again by itself.
+STATUS_SENT_UNSURE = "Sent, please check"
 STATUS_CANCELLED = "Cancelled"
 STATUS_ERROR = "Error"
 
@@ -834,6 +837,25 @@ def _record_sheet_stamp(confirmation, *, status: str, payload: SheetRowPayload) 
     )
 
 
+def _sent_cells(confirmation, label: str) -> dict[str, str]:
+    """What the sheet says about a booked email that was handed over."""
+    from events.event_confirmations import NO_ANSWER_NOTE, booked_email_unsure
+
+    if booked_email_unsure(confirmation):
+        return {
+            "status": STATUS_SENT_UNSURE,
+            "error": NO_ANSWER_NOTE,
+            "sent_at": label,
+            "sent_column_value": f"{STATUS_SENT_UNSURE} ({label})",
+        }
+    return {
+        "status": STATUS_SENT,
+        "error": "",
+        "sent_at": label,
+        "sent_column_value": f"Sent {label}",
+    }
+
+
 def _finalize_queued_sent(
     payload: SheetRowPayload,
     confirmation,
@@ -865,17 +887,15 @@ def _finalize_queued_sent(
         )
 
     stamp_note = ""
+    cells = _sent_cells(confirmation, now_label)
     try:
         write_row_status(
             sheet_id=payload.sheet_id,
             row_number=payload.row_number,
-            status=STATUS_SENT,
-            error="",
             confirmation_uuid=uuid_str,
-            sent_at=now_label,
-            sent_column_value=f"Sent {now_label}",
+            **cells,
         )
-        _record_sheet_stamp(confirmation, status=STATUS_SENT, payload=payload)
+        _record_sheet_stamp(confirmation, status=cells["status"], payload=payload)
     except Exception as stamp_exc:  # noqa: BLE001
         logger.exception(
             "sheet finalize Sent stamp failed row=%s",
@@ -899,10 +919,11 @@ def _finalize_queued_sent(
     return ActionResult(
         ok=True,
         action="send",
-        status=STATUS_SENT,
+        status=cells["status"],
         message=(
             f"Already emailed — stamped Sent for {confirmation.ba_email} "
             f"(no new email)"
+            + (f". {cells['error']}" if cells["error"] else "")
         ),
         confirmation_uuid=uuid_str,
         timezone_name=tz_name,
@@ -1616,19 +1637,18 @@ def _create_and_send(
             timezone_note=tz_note,
         )
 
-    err_note = tz_note
+    cells = _sent_cells(confirmation, now_label)
+    message = cells["error"] or f"Confirmation emailed to {ba_email}"
+    cells["error"] = " ".join(note for note in (cells["error"], tz_note) if note)
     stamp_note = ""
     try:
         write_row_status(
             sheet_id=payload.sheet_id,
             row_number=payload.row_number,
-            status=STATUS_SENT,
-            error=err_note,
             confirmation_uuid=uuid_str,
-            sent_at=now_label,
-            sent_column_value=f"Sent {now_label}",
+            **cells,
         )
-        _record_sheet_stamp(confirmation, status=STATUS_SENT, payload=payload)
+        _record_sheet_stamp(confirmation, status=cells["status"], payload=payload)
     except Exception as stamp_exc:  # noqa: BLE001 — do not 500 after a real send
         logger.exception(
             "sheet Sent stamp failed after email ok row=%s",
@@ -1638,8 +1658,8 @@ def _create_and_send(
     return ActionResult(
         ok=True,
         action="send",
-        status=STATUS_SENT,
-        message=f"Confirmation emailed to {ba_email}{stamp_note}",
+        status=cells["status"],
+        message=f"{message}{stamp_note}",
         confirmation_uuid=uuid_str,
         timezone_name=tz_name,
         timezone_note=tz_note,
@@ -2126,11 +2146,8 @@ def _stamp_mailed_pivot_row(candidate: dict[str, Any]) -> dict[str, Any] | None:
         write_row_status(
             sheet_id=PIVOT_SHEET_ID,
             row_number=int(candidate["row_number"]),
-            status=STATUS_SENT,
-            error="",
             confirmation_uuid=uuid_str,
-            sent_at=label,
-            sent_column_value=f"Sent {label}",
+            **_sent_cells(newest, label),
         )
     except Exception as exc:  # noqa: BLE001 — a failed stamp must not email
         logger.exception(

@@ -18,12 +18,13 @@ from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.utils import timezone
 
-from ambassadors.models import AmbassadorEvent, OpenShift, PushDevice
+from ambassadors.models import Ambassador, AmbassadorEvent, OpenShift, PushDevice
 from ambassadors.shift_sms import QuoSendError
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from digest.cron_views import messages_sent
 from events.models import Event, State, TimeZone
 from utils.abuse.models import AuditLogEntry
+from utils.tests.mail_service import mail_service
 
 User = get_user_model()
 
@@ -167,7 +168,12 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
             )
 
     def _open(self, starts_in=timedelta(days=2), now=None, **event):
+        """In Chicago, unless ``event`` says otherwise."""
         shift = self.create_event(name="Open Shift", tenant=self.tenant)
+        if "timezone" not in event:
+            event["timezone"], _ = TimeZone.objects.get_or_create(
+                name="America/Chicago", defaults={"code": "", "offset": -360}
+            )
         type(shift).objects.filter(pk=shift.pk).update(
             start_time=(now or timezone.now()) + starts_in, **event
         )
@@ -226,8 +232,17 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
         assert (len(texts), len(emails)) == (3, 3)
         row.refresh_from_db()
         assert row.notified_at is None
-        texts, emails = self._run()
+        assert self._run(now=self._after(5)) == ([], [])  # too soon
+        row.refresh_from_db()
+        assert row.notified_at is None
+        texts, emails = self._run(now=self._after(10))
         assert (len(texts), len(emails)) == (3, 0)
+        row.refresh_from_db()
+        assert row.notified_at is not None
+
+    @staticmethod
+    def _after(minutes):
+        return timezone.now() + timedelta(minutes=minutes)
 
     def test_only_the_people_who_were_refused_are_tried_again(self):
         row = self._open()
@@ -239,38 +254,85 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
         row.refresh_from_db()
         assert row.notified_at is None
 
-        again, _ = self._run()
+        again, _ = self._run(now=self._after(10))
 
         assert {to for to, _ in again} == {to for to, _ in texts[1:]}
         row.refresh_from_db()
         assert row.notified_at is not None
 
-    def test_a_person_is_tried_three_times_at_most(self):
+    @pytest.mark.parametrize("status", [402, 503])
+    def test_the_tries_are_spread_over_two_hours(self, status, caplog):
+        """A half-hour outage must not use them up. Staff hear about the end."""
         row = self._open()
-        blocked = {"text": QuoSendError("no", status=402), "email": False}
-        assert [len(self._run(**blocked)[0]) for _ in range(5)] == [3, 3, 3, 0, 0]
+        blocked = {"text": QuoSendError("no", status=status), "email": False}
+        tried = {}
+        for minute in range(0, 150, 10):
+            row.refresh_from_db()
+            assert (row.notified_at is None) == (minute <= 120)
+            assert not [r for r in caplog.records if r.levelname == "ERROR"] == (minute <= 120)
+            if texts := self._run(now=self._after(minute), **blocked)[0]:
+                tried[minute] = len(texts)
+        assert tried == {0: 3, 10: 3, 30: 3, 60: 3, 120: 3}
         assert AuditLogEntry.objects.filter(kind="open_shift_alert").count() == 3
-        row.refresh_from_db()
-        assert row.notified_at is not None
+        [told] = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert told.startswith(f"Open shift {row.pk}: 3 people")
 
     def test_people_who_were_refused_count_toward_the_limit(self):
         self._open()
         blocked = {"text": QuoSendError("no", status=402), "email": False}
         assert len(self._run("--max-per-shift=2", **blocked)[0]) == 2
-        assert len(self._run("--max-per-shift=2")[0]) == 2
+        assert len(self._run("--max-per-shift=2", now=self._after(10))[0]) == 2
 
     @pytest.mark.parametrize("email", [True, False])
     def test_after_a_server_error_there_is_one_email_and_no_second_text(self, email):
         self._open()
         texts, emails = self._run(text=QuoSendError("down", status=504), email=email)
         assert (len(texts), len(emails)) == (3, 3)
-        assert self._run() == ([], [])
+        # Nobody was reached when the email was refused too: once more, later.
+        assert len(self._run(now=self._after(10))[0]) == (0 if email else 3)
 
-    def test_a_text_that_may_have_arrived_is_not_followed_by_an_email(self):
-        self._open()
+    @pytest.mark.parametrize("arrived", [True, False, None])
+    def test_a_text_without_an_answer_is_looked_up_before_it_goes_again(
+        self, monkeypatch, arrived
+    ):
+        """It is not followed by an email at once, since it may still arrive.
+        Ten minutes later Quo knows. ``None``: Quo cannot be read."""
+        row = self._open()
         texts, emails = self._run(text=TimeoutError())
         assert (len(texts), len(emails)) == (3, 0)
-        assert self._run() == ([], [])
+        row.refresh_from_db()
+        assert row.notified_at is None
+
+        looked_for = []
+
+        def look(to, body, since):
+            looked_for.append((to, body))
+            if arrived is None:
+                raise OSError("Quo cannot be read")
+            return arrived
+
+        monkeypatch.setattr("staffing.cascade.quo_has_text", look)
+        again = self._run(now=self._after(10))
+        assert looked_for == texts
+        # Never a second text on a guess. An email cannot be a second text.
+        expected = {True: (0, 0), False: (3, 0), None: (0, 3)}[arrived]
+        assert (len(again[0]), len(again[1])) == expected
+        row.refresh_from_db()
+        assert row.notified_at is not None
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_an_email_without_an_answer_is_sent_again_and_arrives_once(self, took_it):
+        self._open()
+        no_text = QuoSendError("no", status=402)
+        with patch(TEXT, side_effect=no_text), mail_service() as mail:
+            for minutes, down in ((0, True), (10, False), (30, False)):
+                mail.down, mail.takes_it = down, took_it
+                with patch(
+                    "ambassadors.management.commands.send_open_shift_alerts.timezone.now",
+                    return_value=self._after(minutes),
+                ):
+                    call_command("send_open_shift_alerts", stdout=StringIO())
+        assert sorted(mail.to()) == [f"open-{n}@shopper-test.co" for n in range(3)]
 
     def test_a_text_that_quo_took_despite_a_server_error_is_not_followed_by_an_email(
         self, monkeypatch
@@ -292,7 +354,7 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
         zone = TimeZone.objects.create(name="America/New_York", code="", offset=-300)
         cases: list[tuple[dict[str, Any], str]] = [
             ({"timezone": zone}, "Tue, Dec 29 at 11:00 AM"),
-            ({"walkup_code": "OPEN-1"}, "Tue, Dec 29"),  # no zone, so no hour
+            ({"timezone": None}, "Tue, Dec 29"),  # no zone, so no hour
         ]
         for event, when in cases:
             self._open(starts_in=timedelta(hours=24), now=now, **event)
@@ -326,6 +388,24 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
         OpenShift.objects.filter(pk=row.pk).update(notified_at=None)
         self._person("+1 512 555 0102")
         assert self._run() == ([], [])
+
+    @pytest.mark.parametrize("why", ["the text fails", "they replied STOP"])
+    def test_the_email_goes_to_the_real_address_of_any_of_their_profiles(self, why):
+        """Web check-in made the first profile, with a placeholder address."""
+        first = Ambassador.objects.get(phone="5125550101")
+        User.objects.filter(pk=first.user.pk).update(email="p5125550101@walkup.spark")
+        real = self._person("(512) 555-0101")
+        if why == "they replied STOP":
+            Ambassador.objects.filter(pk=real.pk).update(sms_opt_out=True)
+        self._open()
+        refused = QuoSendError("no", status=402)
+        texts, emails = self._run(
+            text="id" if why == "they replied STOP" else refused, email=True
+        )
+        numbers = [to for to, _ in texts]
+        assert real.user.email in emails
+        assert not [address for address in emails if "walkup" in address]
+        assert numbers.count("+15125550101") == (0 if why == "they replied STOP" else 1)
 
     def test_the_dropper_and_the_booked_are_not_offered_it_on_another_profile(self):
         row = self._open()
@@ -450,12 +530,11 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
         """9:30 PM in Chicago is 7:30 PM in Los Angeles."""
         self.settings.TEXT_QUIET_HOURS_ENABLED = True
         now = datetime(2026, 12, 28, 21, 30, tzinfo=CENTRAL)
-        for name, offset, texts in (
-            ("America/Chicago", -360, 0), ("America/Los_Angeles", -480, 3),
-        ):
-            zone = TimeZone.objects.create(name=name, code="", offset=offset)
-            self._open(starts_in=timedelta(hours=14), now=now, timezone=zone)
-            assert len(self._run(now=now)[0]) == texts, name
+        self._open(starts_in=timedelta(hours=14), now=now)
+        assert self._run(now=now) == ([], [])
+        zone = TimeZone.objects.create(name="America/Los_Angeles", code="", offset=-480)
+        self._open(starts_in=timedelta(hours=14), now=now, timezone=zone)
+        assert len(self._run(now=now)[0]) == 3
 
     def test_quiet_hours_go_by_the_state_when_there_is_no_time_zone(self):
         """A walk-in event has a state only."""
@@ -465,8 +544,15 @@ class TestOpenShiftTextsOnce(AmbassadorsGraphQLTestCase):
             state = State.objects.create(
                 name=code, code=code, created_by=self.get_system_user()
             )
-            self._open(starts_in=timedelta(hours=14), now=now, state=state)
+            self._open(starts_in=timedelta(hours=14), now=now, state=state, timezone=None)
             assert len(self._run(now=now)[0]) == texts, code
+
+    @pytest.mark.parametrize(("hour", "texts"), [(9, 0), (10, 3), (19, 3), (20, 0)])
+    def test_an_offer_from_nowhere_known_waits_until_it_is_day_on_both_coasts(self, hour, texts):
+        self.settings.TEXT_QUIET_HOURS_ENABLED = True
+        now = datetime(2026, 12, 28, hour, 30, tzinfo=CENTRAL)
+        self._open(starts_in=timedelta(hours=14), now=now, timezone=None)
+        assert len(self._run(now=now)[0]) == texts
 
     def test_quiet_hours_are_off_by_default_and_on_for_the_live_server(self):
         from django.conf import settings as real

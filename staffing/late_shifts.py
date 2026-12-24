@@ -14,9 +14,9 @@ from html import escape
 
 from django.conf import settings
 
-from ambassadors.models import AmbassadorEvent, Attendance
+from ambassadors.models import Ambassador, AmbassadorEvent, Attendance
 from ambassadors.queries import _shift_time_labels
-from ambassadors.shift_sms import MAX_SEND_ATTEMPTS, _venue, normalize_us_phone
+from ambassadors.shift_sms import _venue, normalize_us_phone
 from events.live_board import NO_SHOW_GRACE_MIN
 from events.outbound_policy import apply_outbound_policy
 from pilot.webhook_cards import _admin_portal_base
@@ -24,7 +24,15 @@ from utils.abuse.models import AuditLogEntry
 from utils.deep_links import with_tenant
 from utils.graphql.permissions import is_ignite_domain_email
 from utils.mailer import Envelope, Mailer
-from utils.send_once import NOBODY, SENT, already_sent, claim, send_claimed
+from utils.send_once import (
+    NOBODY,
+    RETRY_WAITS,
+    SENT,
+    already_sent,
+    claim,
+    is_last_try,
+    send_claimed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,7 +212,8 @@ def tell_staff(late: list[AmbassadorEvent], now: datetime) -> tuple[int, bool]:
     """Email staff about the people on one shift they have not heard about yet.
 
     Returns how many of ``late`` were news, and whether that email went out. One
-    that was refused goes out on a later run, ``MAX_SEND_ATTEMPTS`` tries in all.
+    that did not is tried again for two hours (``RETRY_WAITS``), for as long as
+    the person is late.
     """
     # Somebody booked twice on the shift is named once: the second claim of the
     # same key finds the first.
@@ -216,7 +225,7 @@ def tell_staff(late: list[AmbassadorEvent], now: datetime) -> tuple[int, bool]:
                 KIND,
                 message_key(booking),
                 tenant_id=booking.event.tenant_id,
-                tries=MAX_SEND_ATTEMPTS,
+                waits=RETRY_WAITS,
             )
         )
     ]
@@ -229,6 +238,14 @@ def tell_staff(late: list[AmbassadorEvent], now: datetime) -> tuple[int, bool]:
         logger.warning(
             "late-shift email not sent event=%s: %s", mail.event.pk, type(exc).__name__
         )
+        if any(is_last_try(entry, RETRY_WAITS) for entry, _ in news):
+            # Staff get this one by email (utils.error_monitor), hours later or not.
+            logger.error(
+                "Staff were not told that somebody is late or has not confirmed."
+                " The email did not go out in %s tries. See the live board, event %s.",
+                len(RETRY_WAITS) + 1,
+                mail.event.pk,
+            )
         return len(news), False
     if outcome == NOBODY:
         logger.warning(
@@ -239,12 +256,35 @@ def tell_staff(late: list[AmbassadorEvent], now: datetime) -> tuple[int, bool]:
 
 
 def told_since(since: datetime):
-    return AuditLogEntry.objects.filter(
-        kind=KIND, success=True, created_at__gte=since
-    ).values_list("operation", flat=True)
+    """The emails about late people, the ones that did not go out included."""
+    return AuditLogEntry.objects.filter(kind=KIND, created_at__gte=since).values_list(
+        "operation", flat=True
+    )
+
+
+def check_ins_on(event_ids: set[int]):
+    return Attendance.objects.filter(
+        event_id__in=event_ids, ambassador_id__isnull=False
+    ).values_list("ambassador_id", "ambassador__phone", "event_id")
 
 
 def late_people(since: datetime) -> set[tuple[int, int]]:
-    """``(ambassador id, event id)`` of everybody staff were emailed about."""
+    """``(ambassador id, event id)`` of everybody the check found late or not
+    confirmed, and who did not check in after all. Web check-in keeps a separate
+    profile per phone number, so the number counts too."""
     keys = (key.split(":") for key in told_since(since))
-    return {(int(who), int(event)) for event, who, *_ in keys}
+    late = {(int(who), int(event)) for event, who, *_ in keys}
+    if not late:
+        return late
+    phones = dict(
+        Ambassador.objects.filter(pk__in={who for who, _ in late}).values_list("pk", "phone")
+    )
+    came: set[tuple[int | str | None, int]] = set()
+    for who, phone, event in check_ins_on({event for _, event in late}):
+        came |= {(who, event), (normalize_us_phone(phone) or who, event)}
+    return {
+        (who, event)
+        for who, event in late
+        if (who, event) not in came
+        and (normalize_us_phone(phones.get(who)), event) not in came
+    }

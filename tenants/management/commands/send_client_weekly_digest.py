@@ -70,6 +70,7 @@ from events.torch_retail_routing import torch_weekly_digest_emails
 from tenants.models import Tenant
 from utils.send_once import (
     ALREADY_SENT,
+    HOW_TO_FINISH,
     NOBODY,
     NotAccepted,
     already_sent,
@@ -264,5 +265,5 @@ class Command(BaseCommand):
             raise CommandError(
                 f"{len(failed)} weekly digest(s) failed "
                 f"(tenant ids {', '.join(map(str, failed))}). Each error is in the "
-                "log. Start the job again to send only the ones that did not go out."
+                f"log. {HOW_TO_FINISH} with --tenant and --only-email."
             )

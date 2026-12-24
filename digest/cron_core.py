@@ -107,23 +107,51 @@ def locked_answer() -> JsonResponse:
     return JsonResponse({"ok": False, "skipped": "locked"}, status=409)
 
 
+# Calls that only look something up, on an endpoint that also runs a job.
+_LOOK_UPS = ("list", "status", "suggest-links")
+
+
 def job_ran(request: HttpRequest, response: HttpResponseBase) -> bool:
     """Whether this counts as the job's last run, for the health check.
 
     Not for a caller that no check let in, whatever it was answered: anybody can
-    send OPTIONS and get a 200, or make an endpoint fail. Not for a practice
-    run, and not for a run that stood down.
+    send OPTIONS and get a 200, or make an endpoint fail. Not for a GET (most
+    only answer that they are there), a look-up, settings that were refused, a
+    practice run (asked for, or because the caller left out the setting that
+    makes it real), or a run that stood down.
     """
-    if getattr(request, "_cron_caller", None) is not _CHECKED:
+    if getattr(request, "_cron_caller", None) is not _CHECKED or request.method != "POST":
         return False
-    asked = request.GET.get("dry_run") or request.POST.get("dry_run") or ""
-    if asked.strip().lower() in ("1", "true", "yes", "on"):
+
+    def asked(name: str) -> str:
+        return (request.GET.get(name) or request.POST.get(name) or "").strip().lower()
+
+    def switched_on(name: str) -> bool:
+        return asked(name) in ("1", "true", "yes", "on")
+
+    if (
+        switched_on("dry_run")
+        or asked("action") in _LOOK_UPS
+        or asked("find_merchant")
+        or response.status_code == 400
+    ):
         return False
     try:
         answer = json.loads(getattr(response, "content", b""))
     except ValueError:
         return True
-    return not (isinstance(answer, dict) and answer.get("skipped") == "locked")
+    if not isinstance(answer, dict):
+        return True
+    if answer.get("skipped") == "locked":
+        return False
+    if switched_on("apply") or switched_on("execute"):
+        return True  # also when a setting on the server holds the changes back
+    if answer.get("dry_run") is True:
+        return False
+    # The brand set-up check changes nothing, and emails staff what it found.
+    return switched_on("notify") or all(
+        answer.get(name) is not False for name in ("apply", "applied", "executed")
+    )
 
 
 # (lock, thread, asyncio task or None) for every run in this process that holds

@@ -42,6 +42,7 @@ from recaps.envelopes import ClientWeeklyDigestMailer
 from recaps.tenant_overview import _tenant_event_recap_counts_window
 from recaps.weekly_digest import build_weekly_digest
 from tenants.management.commands import send_client_weekly_digest as cmd_mod
+from utils.tests.mail_service import mail_service
 
 # Fixed "now": mid-June 2026. Trailing window = Jun 8–15, look-ahead = Jun 15–22.
 _FAKE_NOW = timezone.make_aware(datetime.datetime(2026, 6, 15, 10, 30, 0))
@@ -341,6 +342,21 @@ class TestClientWeeklyDigest(AmbassadorsGraphQLTestCase):
         with pytest.raises(CommandError, match=str(self.enabled_tenant.id)):
             self._run(answer=False)
         assert self._run() == ["Girl Beer"]
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_a_digest_without_an_answer_arrives_once_when_the_job_starts_again(self, took_it):
+        """The error says to start the job again, so that has to work."""
+        with (
+            mock.patch.object(cmd_mod.timezone, "now", return_value=_FAKE_NOW),
+            mail_service() as mail,
+        ):
+            mail.down, mail.takes_it = True, took_it
+            with pytest.raises(CommandError, match="Start the job again within a day"):
+                call_command("send_client_weekly_digest")
+            mail.down = False
+            call_command("send_client_weekly_digest")
+            call_command("send_client_weekly_digest")
+        assert mail.to() == self.enabled_tenant.recap_recipient_emails.split(", ")
 
     def test_one_address_on_request_always_gets_its_copy(self):
         one = ("--only-email=ops@girlbeer.com", f"--tenant={self.enabled_tenant.id}")

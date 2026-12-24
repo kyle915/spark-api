@@ -29,6 +29,7 @@ from django.utils import timezone as djtz
 from digest.cron_views import messages_sent
 from events.event_confirmations import (
     absolute_public_url,
+    booked_email_unsure,
     build_context,
     build_subject,
     checkin_url_for,
@@ -48,6 +49,7 @@ from events.models import (
     TimeZone,
 )
 from tenants.models import Tenant
+from utils.tests.mail_service import mail_service
 
 CHICAGO = ZoneInfo("America/Chicago")
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -629,7 +631,7 @@ class TestReminderWindows:
 # Who the sweep is allowed to reach
 # ---------------------------------------------------------------------------
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 class TestSweepExclusions:
     def _due_at_t24(self, **kwargs):
         tenant = _tenant()
@@ -813,19 +815,42 @@ class TestFailedRemindersAreRetried:
             updated_at=djtz.now() - timedelta(minutes=minutes)
         )
 
-    @pytest.mark.parametrize("stage", ["t24", "t3"])
-    def test_an_email_that_may_have_gone_out_is_not_sent_again(self, stage):
-        c = self._due_at_t24()
-        unsure = TimeoutError("no answer")
-        setattr(unsure, "may_have_gone_out", True)
-        with patch(SEND_PATH, side_effect=unsure) as send:
-            assert send_confirmation_stage(c, stage).sent is True
-            self._minutes_pass(60)
-            assert send_confirmation_stage(c, stage).reason == "already-sent"
-        assert send.call_count == 1
-        assert (c.id, stage) not in [(x.id, s) for x, s in due_reminders()]
-        row = EventConfirmationSend.objects.get(confirmation=c, stage=stage)
-        assert row.sent_at is not None and "no answer" in row.last_error
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_a_reminder_without_an_answer_is_sent_again_and_arrives_once(self, took_it):
+        c = self._due_at_t24(ba_email="ba@shopper-test.co")
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, took_it
+            call_command("send_event_confirmations", stdout=StringIO())
+            row = EventConfirmationSend.objects.get(confirmation=c)
+            assert row.sent_at is None and row.last_error
+            mail.down = False
+            for _ in range(2):
+                self._minutes_pass(10)
+                call_command("send_event_confirmations", stdout=StringIO())
+            assert mail.to() == [c.ba_email]
+        row.refresh_from_db()
+        assert row.sent_at is not None
+
+    def test_a_booked_email_without_an_answer_is_told_to_staff(self, caplog):
+        """No sweep sends this one again, so somebody has to look."""
+        c = self._due_at_t24(ba_email="ba@shopper-test.co")
+        with mail_service() as mail:
+            mail.down = True
+            result = send_confirmation_stage(c, EventConfirmation.STAGE_BOOKED)
+            assert (result.sent, result.unsure) == (True, True)
+            mail.down = False
+            again = send_confirmation_stage(c, EventConfirmation.STAGE_BOOKED)
+        assert again.reason == "already-sent"
+        assert booked_email_unsure(c)
+        [told] = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert "Please check" in told and c.ba_email not in told
+
+    def test_a_booked_email_that_went_out_is_not_unsure(self):
+        c = self._due_at_t24(ba_email="ba@shopper-test.co")
+        assert not booked_email_unsure(c)
+        with mail_service():
+            assert not send_confirmation_stage(c, EventConfirmation.STAGE_BOOKED).unsure
+        assert not booked_email_unsure(c)
 
     def test_the_tries_are_spread_out(self):
         """Ten minutes after the first, half an hour after the second."""

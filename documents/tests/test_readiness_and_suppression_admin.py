@@ -427,7 +427,7 @@ def test_send_document_expiry_reminders_readiness_nudges_and_dedupe():
     sent_emails: list[tuple[str, str, str]] = []
     sent_sms: list[tuple[str, str]] = []
 
-    def _fake_email(to_email, subject, body, *, context="document_expiry"):
+    def _fake_email(to_email, subject, body, *, context="document_expiry", nudge=None):
         sent_emails.append((to_email, subject, body))
         return True
 

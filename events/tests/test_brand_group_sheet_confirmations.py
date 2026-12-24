@@ -35,6 +35,7 @@ from events.sheet_event_confirmations import (
     validate_sheet_id,
 )
 from tenants.models import Tenant
+from utils.tests.mail_service import mail_service
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -603,6 +604,68 @@ class TestPivotSheetSend:
         assert result.ok is False
         assert result.details.get("already_sent") is True
         assert EventConfirmation.objects.count() == 0
+
+    def test_the_sheet_does_not_say_sent_when_nobody_knows(self):
+        """The mail service took the request and never answered. Then again for
+        a row that is only stamped, not mailed."""
+        from events.sheet_event_confirmations import (
+            STATUS_QUEUED,
+            _stamp_mailed_pivot_row,
+        )
+
+        when = (datetime.now(EASTERN) + timedelta(days=10)).replace(
+            hour=14, minute=0, second=0, microsecond=0
+        )
+        payload = payload_from_mapping(
+            self._row(
+                Date=f"{when.strftime('%b')} {when.day}, {when.year}",
+                Email="ba@shopper-test.co",
+            ),
+            row_number=2,
+            sheet_id=PIVOT_SHEET_ID,
+            dry_run=False,
+        )
+        with (
+            patch(
+                "events.sheet_event_confirmations.resolve_timezone_for_row",
+                return_value=("America/New_York", ""),
+            ),
+            patch("events.sheet_event_confirmations.write_row_status") as write,
+            mail_service() as mail,
+        ):
+            mail.down = True
+            first = send_from_sheet_row(payload)
+            mail.down = False
+            confirmation = EventConfirmation.objects.get()
+            payload.confirmation_status = STATUS_QUEUED
+            queued = send_from_sheet_row(payload)
+            starts = confirmation.local_start()
+            assert starts is not None
+            blank = _stamp_mailed_pivot_row(
+                {
+                    "row_number": 2,
+                    "email": confirmation.ba_email,
+                    "store_name": confirmation.store_name,
+                    "day": when.date(),
+                    "clock": starts.time(),
+                }
+            )
+            assert mail.inbox == []  # it was never taken, and nobody can tell
+        assert first.ok and queued.ok and blank and blank["stamp"] == "stamped"
+        assert "Please check" in first.message and "emailed to" not in first.message
+        assert "Please check" in queued.message
+        stamps = [call.kwargs for call in write.call_args_list]
+        stamps = [stamp for stamp in stamps if stamp["status"] != STATUS_QUEUED]
+        assert len(stamps) == 3
+        for stamp in stamps:
+            assert stamp["status"] == "Sent, please check"
+            assert "Please check" in stamp["error"]
+            assert "please check" in stamp["sent_column_value"]
+        confirmation.refresh_from_db()
+        assert confirmation.sheet_stamp_status == "Sent, please check"
+        # Still a sent row: nothing mails it again by itself.
+        payload.confirmation_status = "Sent, please check"
+        assert send_from_sheet_row(payload).details.get("already_sent") is True
 
     def test_standing_code_is_not_reminted(self):
         self.pivot.checkin_code = "PE-OTHER1"

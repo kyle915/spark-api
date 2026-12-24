@@ -30,8 +30,10 @@ from django.test import Client, override_settings
 
 from ambassadors.models import AmbassadorEvent, Attendance, PushDevice, Source
 from ambassadors.mutations import _auto_confirm_on_attendance
+from ambassadors.shift_sms import QuoSendError
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from utils.tests.db_drop import end_this_connection
+from utils.tests.mail_service import mail_service
 
 
 CONFIRMATIONS_CRON_URL = "/internal/cron/shift-confirmations"
@@ -291,13 +293,95 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
             self._run()
         assert self._count_emails() == 1
 
-    def test_an_ask_that_may_have_gone_out_is_not_repeated(self):
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_an_ask_without_an_answer_is_sent_again_and_arrives_once(self, took_it):
         PushDevice.objects.all().delete()
-        self._shift_starting_in(20)
-        no_answer = OSError("no answer")
-        setattr(no_answer, "may_have_gone_out", True)
-        assert self._count_emails(no_answer) == 1
-        assert self._count_emails() == 0
+        self.ba_user.email = "asked@shopper-test.co"
+        self.ba_user.save(update_fields=["email"])
+        ae = self._shift_starting_in(20)
+        with mail_service() as mail_box:
+            mail_box.down, mail_box.takes_it = True, took_it
+            assert "1 failed" in self._run()
+            ae.refresh_from_db()
+            assert ae.confirmation_requested_at is None
+            mail_box.down = False
+            self._run()
+            self._run()
+            assert mail_box.to() == ["asked@shopper-test.co"]
+        ae.refresh_from_db()
+        assert ae.confirmation_requested_at is not None
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_a_text_without_an_answer_is_looked_up_before_it_goes_again(
+        self, monkeypatch, took_it
+    ):
+        """Quo has no way to say "this is the same text"."""
+        PushDevice.objects.all().delete()
+        self.ba_user.email = "asked@walkup.spark"
+        self.ba_user.save(update_fields=["email"])
+        self.ambassador.phone = "5125550188"
+        self.ambassador.save(update_fields=["phone"])
+        ae = self._shift_starting_in(20)
+        sent: list[dict[str, str]] = []
+        quo = {"down": True, "readable": True}
+
+        def send(*, to, body):
+            if took_it or not quo["down"]:
+                sent.append(
+                    {
+                        "direction": "outgoing",
+                        "text": body,
+                        "createdAt": datetime.now(_tz.utc).isoformat(),
+                    }
+                )
+            if quo["down"]:
+                raise QuoSendError("Quo answered 503", status=503)
+            return "msg_1"
+
+        def read(path, query):
+            if not quo["readable"]:
+                raise OSError("Quo cannot be read")
+            return {"data": sent}
+
+        monkeypatch.setattr("ambassadors.shift_sms.sms_configured", lambda: True)
+        monkeypatch.setattr("ambassadors.shift_sms._from_number_id", lambda: "PN1")
+        monkeypatch.setattr("ambassadors.shift_sms._quo_get", read)
+        monkeypatch.setattr("ambassadors.shift_sms.send_quo_sms", send)
+
+        assert "1 failed" in self._run()
+        quo.update(down=False, readable=False)
+        assert "1 failed" in self._run()  # held until Quo can be read
+        assert len(sent) == took_it
+        quo["readable"] = True
+        self._run()
+        self._run()
+        assert len(sent) == 1
+        ae.refresh_from_db()
+        assert ae.confirmation_requested_at is not None
+
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_a_staff_alert_without_an_answer_is_sent_again_and_arrives_once(
+        self, took_it
+    ):
+        ae = self._shift_starting_in(2)
+        AmbassadorEvent.objects.filter(id=ae.id).update(
+            confirmation_requested_at=datetime.now(_tz.utc) - timedelta(hours=20)
+        )
+        with mail_service() as mail_box:
+            mail_box.down, mail_box.takes_it = True, took_it
+            self._run()
+            mail_box.down = False
+            self._run()
+            self._run()
+            assert mail_box.to() == ["ops@igniteproductions.co"]
+
+    def test_a_run_that_asks_three_days_ahead_asks_once(self):
+        PushDevice.objects.all().delete()
+        self._shift_starting_in(70)
+        with patch("utils.mailer.Mailer.send_now", return_value=True) as send:
+            for _ in range(2):
+                self._run("--lead-hours", "72")
+        assert send.call_count == 1
 
     def test_a_run_that_stops_halfway_does_not_ask_the_first_again(self):
         PushDevice.objects.all().delete()
@@ -331,7 +415,7 @@ class TestSendShiftConfirmations(AmbassadorsGraphQLTestCase):
         assert msg.to == ["ops@igniteproductions.co"]  # staff only
         assert "unconfirmed BA" in msg.subject
         assert "ba-conf@test.com" in msg.body
-        assert "no reply to the confirmation push" in msg.body
+        assert "no reply to our text or email" in msg.body
         ae.refresh_from_db()
         assert ae.unconfirmed_alerted_at is not None
         # Dedup: second run sends no second email.

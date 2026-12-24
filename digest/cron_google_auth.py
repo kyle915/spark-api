@@ -165,10 +165,9 @@ def _endpoint_allowed(request: HttpRequest) -> bool:
     if not request.path.startswith(_CRON_PREFIX):
         return False
     planned = GOOGLE_SIGNED_ENDPOINTS.get(request.path[len(_CRON_PREFIX) :], ())
-    # Lists, so a setting given twice is refused. The jobs also read settings
-    # from a posted form, and Google sends none.
+    # Lists, so a setting given twice is refused.
     asked = dict(request.GET.lists())
-    return not request.POST and any(
+    return any(
         asked == {name: [value] for name, value in settings.items()} for settings in planned
     )
 
@@ -204,10 +203,15 @@ def google_signed(request: HttpRequest) -> bool:
         logger.warning("Google-signed cron call refused: %s", type(exc).__name__)
         return False
     if (
-        claims["iss"] in GOOGLE_ISSUERS
-        and claims.get("email") == account
-        and claims.get("email_verified") is True
+        claims["iss"] not in GOOGLE_ISSUERS
+        or claims.get("email") != account
+        or claims.get("email_verified") is not True
     ):
-        return True
-    logger.warning("Google-signed cron call refused: not the scheduler's account")
-    return False
+        logger.warning("Google-signed cron call refused: not the scheduler's account")
+        return False
+    # The jobs also read settings from a posted form, and Google sends none. Read
+    # last: a stranger's form with too many fields is an error that staff hear about.
+    if request.POST:
+        logger.warning("Google-signed cron call refused: settings in a form")
+        return False
+    return True

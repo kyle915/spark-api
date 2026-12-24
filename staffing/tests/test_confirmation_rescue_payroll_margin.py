@@ -337,6 +337,16 @@ def test_confirm_shift_token_and_public_view_get_post_idempotent_and_release():
     tok = mint_shift_confirm_token(77, 19)
     assert verify_shift_confirm_token(tok) == (77, 19)
     assert verify_shift_confirm_token("bad-token") is None
+    # The same time gives the same link; it runs out seven days later.
+    dated = [
+        mint_shift_confirm_token(77, 19, at=datetime.now(dt_tz.utc) - timedelta(days=days))
+        for days in (6, 8, -2)
+    ]
+    assert [verify_shift_confirm_token(t) for t in dated] == [(77, 19), None, (77, 19)]
+    noon = datetime(2026, 12, 10, 12, 0, tzinfo=dt_tz.utc)
+    assert mint_shift_confirm_token(77, 19, at=noon) == mint_shift_confirm_token(
+        77, 19, at=noon
+    )
     url = shift_confirm_url(tok)
     # The client site would answer with its sign-in page.
     assert url == f"https://api.igniteproductions.co/api/public/confirm-shift/{tok}"
@@ -541,6 +551,7 @@ def test_send_shift_confirmations_reaches_web_sms_and_email_bas_without_push_dev
         patch("events.models.EventConfirmation.objects", _fake_qs([])),
         patch("ambassadors.shift_sms.sms_configured", return_value=True),
         patch("ambassadors.shift_sms.quo_says_opted_out", return_value=False),
+        patch("ambassadors.shift_sms.quo_has_text", return_value=False),
         patch(
             "ambassadors.shift_sms.send_quo_sms",
             side_effect=lambda **kw: sent_sms.append(kw) or "msg_123",

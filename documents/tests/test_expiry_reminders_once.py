@@ -13,6 +13,8 @@ from academy.models import BrandCertification, TrainingHub
 from ambassadors.models import AmbassadorEvent
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from documents.models import AmbassadorDocument, DocumentStatus, DocumentType
+from utils.abuse.models import AuditLogEntry
+from utils.send_once import sending
 
 EMAIL = "utils.mailer.Mailer.send_now"
 
@@ -79,14 +81,41 @@ class TestExpiryRemindersOnce(AmbassadorsGraphQLTestCase):
         cache.clear()
         assert self._run() == []
 
-    @pytest.mark.parametrize("kind", ["_document", "_certificate", "_shift"])
-    def test_a_reminder_that_may_have_gone_out_is_not_repeated(self, kind):
+    @pytest.mark.parametrize("kind", ["_document", "_certificate"])
+    def test_a_notice_that_may_have_gone_out_waits_for_the_next_day(self, kind):
         getattr(self, kind)()
         no_answer = OSError("no answer")
         setattr(no_answer, "may_have_gone_out", True)
         assert len(self._run(answer=no_answer)) == 1
         cache.clear()
         assert self._run() == []
+
+    @pytest.mark.parametrize("hours", [0, 24])
+    def test_a_shift_nudge_without_an_answer_is_sent_again(self, hours):
+        """It goes out once per shift, so nothing else would bring it back."""
+        self._shift()
+        no_answer = OSError("no answer")
+        setattr(no_answer, "may_have_gone_out", True)
+        assert len(self._run(answer=no_answer)) == 1
+        [nudge] = AuditLogEntry.objects.filter(kind="readiness_nudge")
+        first = nudge.params["message"]
+        cache.clear()
+        with (
+            mock.patch(
+                "documents.management.commands.send_document_expiry_reminders"
+                ".timezone.now",
+                return_value=timezone.now() + timedelta(hours=hours),
+            ),
+            mock.patch(
+                "documents.management.commands.send_document_expiry_reminders.sending",
+                side_effect=sending,
+            ) as sent_as,
+        ):
+            assert len(self._run()) == 1
+            assert self._run() == []
+        # The same email to the mail service, for as long as it remembers.
+        [call] = sent_as.call_args_list
+        assert (call.args[0].params["message"] == first) == (hours == 0)
 
     def test_an_expiry_notice_comes_back_the_next_day(self):
         self._document()

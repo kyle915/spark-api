@@ -491,7 +491,7 @@ def test_send_bulk_readiness_nudge_suppression_ready_skip_cap_and_audit():
     sent_emails: list[tuple[str, str, str]] = []
     sent_sms: list[tuple[str, str]] = []
 
-    def _fake_email(to_email, subject, body, *, context="document_expiry"):
+    def _fake_email(to_email, subject, body, *, context="document_expiry", nudge=None):
         sent_emails.append((to_email, subject, body))
         return True
 

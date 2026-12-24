@@ -16,6 +16,7 @@ Daily multi-channel compliance, brand-certification & pre-shift readiness watchd
 
 Each notice is written down before it is sent (``utils.send_once``): expiry
 notices once a day, readiness nudges once per shift, however often this runs.
+A nudge that got no answer from the mail service is sent again by the next run.
 
 Zero DB migrations. Best-effort per recipient so one bad contact never aborts the run.
 """
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import html as html_lib
 import logging
+from contextlib import nullcontext
 from datetime import timedelta
 
 from django.core.cache import cache
@@ -33,7 +35,7 @@ from django.utils import timezone
 
 from utils.ambassador_sign_in import PAPERWORK_HELP, SUPPORT_TEXT_NUMBER
 from utils.mailer import may_have_gone_out
-from utils.send_once import claim, ops_day, release
+from utils.send_once import claim, not_sure, ops_day, release, sending
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +60,11 @@ def _send_expiry_email(
     body: str,
     *,
     context: str = "document_expiry",
+    nudge=None,
 ) -> bool:
-    """True when the email went out, or may have."""
+    """True when the email went out. An expiry notice comes back the next day,
+    so there it is also True when nobody knows. A nudge does not: its entry
+    (``nudge``) then says so, and the next run sends it again."""
     from utils.email_suppression import is_email_suppressed
     from utils.mailer import Envelope, Mailer, is_placeholder_recipient_email
     from utils.outbound import block_if_suppressed
@@ -81,10 +86,14 @@ def _send_expiry_email(
             )
 
     try:
-        res = _ComplianceNoticeMailer().send_now()
+        with sending(nudge) if nudge is not None else nullcontext():
+            res = _ComplianceNoticeMailer().send_now()
         return res is not False and res is not None
     except Exception as exc:  # noqa: BLE001
         logger.warning("%s email failed", context, exc_info=True)
+        if nudge is not None and may_have_gone_out(exc):
+            not_sure(nudge)
+            return False
         return may_have_gone_out(exc)
 
 
@@ -609,7 +618,10 @@ class Command(BaseCommand):
                     continue
 
                 nudge = claim(
-                    READINESS_NUDGE_KIND, op_by_pair[pair], tenant_id=tid
+                    READINESS_NUDGE_KIND,
+                    op_by_pair[pair],
+                    tenant_id=tid,
+                    repeat_after_a_day=True,
                 )
                 if nudge is None:
                     continue
@@ -619,6 +631,7 @@ class Command(BaseCommand):
                     email_subject,
                     email_body,
                     context="readiness_nudge",
+                    nudge=nudge,
                 ):
                     channels.append("email")
                 if _send_expiry_sms(

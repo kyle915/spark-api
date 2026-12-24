@@ -23,6 +23,7 @@ from recaps.models import (
     Recap,
     RecapSection,
 )
+from utils.abuse.models import AuditLogEntry
 from utils.tests.recap_answers import add_signal_answer
 
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=_tz.utc)
@@ -961,11 +962,17 @@ class TestWeeklyRunSurvivesOneBrand(_ExecSummaryFixtures):
         self.refused = set()
         assert {brand for brand, _to in self._run()[0]} == {"Second Brand"}
 
-    def test_an_email_that_may_have_gone_out_is_not_sent_again(self):
+    def test_an_email_without_an_answer_is_sent_again_as_the_same_one(self):
         self.unsure = {"Second Brand"}
         sent, error = self._run()
         assert len(sent) == 4
         assert "Second Brand" in error  # so staff hear about it
+
+        entries = AuditLogEntry.objects.filter(tenant_id=self.second.id).order_by("pk")
+        first = [e.params["message"] for e in entries.all()]
+        self.unsure = set()
+        assert {brand for brand, _to in self._run()[0]} == {"Second Brand"}
+        assert [e.params["message"] for e in entries.all()] == first
         assert self._run() == ([], "")
 
     def test_a_dry_run_records_nothing_and_to_always_sends(self):

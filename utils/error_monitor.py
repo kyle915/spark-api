@@ -164,7 +164,7 @@ def _send_notice(row) -> bool | None:
 def _email_staff(subject: str, body: str) -> bool | None:
     from django.conf import settings
 
-    from utils.mailer import Envelope, Mailer
+    from utils.mailer import Envelope, Mailer, same_message
 
     recipients = list(getattr(settings, "BACKEND_ERROR_ALERT_EMAILS", []) or [])
     if not recipients:
@@ -174,7 +174,10 @@ def _email_staff(subject: str, body: str) -> bool | None:
         def envelope(self) -> Envelope:
             return Envelope(subject=subject, html=body, to_emails=recipients)
 
-    return _AlertMailer().send()
+    # An error can be reported while another message is being sent. The alert is
+    # not that message.
+    with same_message(""):
+        return _AlertMailer().send()
 
 
 class ErrorEventLogHandler(logging.Handler):

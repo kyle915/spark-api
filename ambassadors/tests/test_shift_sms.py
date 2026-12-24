@@ -488,10 +488,11 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
         ]
 
     @override_settings(**LIVE, TEXT_QUIET_HOURS_ENABLED=True)
-    @pytest.mark.parametrize("state, texts", [("NY", 0), ("CA", 1), (None, 1)])
+    @pytest.mark.parametrize("state, texts", [("NY", 0), ("KY", 0), ("CA", 1), (None, 0)])
     def test_a_walk_in_goes_by_the_clock_of_its_state(self, state, texts):
         """A walk-in has a state and no time zone. 8:30 PM in Chicago is
-        9:30 PM in New York and 6:30 PM in Los Angeles."""
+        9:30 PM in New York and most of Kentucky, and 6:30 PM in Los Angeles.
+        Without a state it could be anywhere."""
         from events.models import State
 
         event = self._event(start=None, end=None)
@@ -506,6 +507,17 @@ class TestShiftSms(AmbassadorsGraphQLTestCase):
         self._punch(event, "clock_in", evening - timedelta(hours=5))
         self._punch(event, "clock_out", evening - timedelta(hours=1))
         assert self._run(now=evening)["sent"] == texts
+
+    @override_settings(**LIVE, TEXT_QUIET_HOURS_ENABLED=True)
+    def test_a_shift_from_nowhere_known_is_texted_when_it_is_day_on_both_coasts(self):
+        """9:30 AM in Chicago is 7:30 AM in Los Angeles."""
+        late = datetime(2026, 11, 10, 20, 0, tzinfo=CHICAGO)
+        event = self._event(start=None, end=None)
+        type(event).objects.filter(id=event.id).update(timezone=None)
+        self._punch(event, "clock_in", late - timedelta(hours=4))
+        self._punch(event, "clock_out", late)
+        hours = (0.75, 13.5, 14.5)
+        assert [self._run(now=late + timedelta(hours=h))["sent"] for h in hours] == [0, 0, 1]
 
     # --- dismissed -------------------------------------------------------
 

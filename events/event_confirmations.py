@@ -56,7 +56,7 @@ from tenants.capabilities import (
     tenant_prefers_legacy_confirmation_products,
 )
 from tenants.models import Tenant
-from utils.mailer import Envelope, Mailer, may_have_gone_out
+from utils.mailer import Envelope, Mailer, may_have_gone_out, same_message
 from utils.stored_links import BRAND_HELP_FOLDERS, healed_link
 
 logger = logging.getLogger(__name__)
@@ -772,11 +772,19 @@ class EventConfirmationMailer(Mailer):
 # Sending — at-most-once per (confirmation, stage)
 # ---------------------------------------------------------------------------
 
+# For staff, when nobody knows whether a booked email arrived.
+NO_ANSWER_NOTE = (
+    "The mail service did not answer, so the email may not have arrived. Please check."
+)
+
+
 @dataclass
 class SendResult:
     stage: str
     sent: bool
     reason: str = ""
+    # Handed over, but the mail service did not answer.
+    unsure: bool = False
 
     def __bool__(self) -> bool:  # truthy only when an email actually left
         return self.sent
@@ -800,9 +808,11 @@ def send_confirmation_stage(
     a BA, which is the right way round for a job that runs every 15 minutes.
 
     A send that fails leaves ``sent_at`` NULL with the error recorded, so a
-    later sweep retries it until ``MAX_ATTEMPTS`` rather than dropping it. When
-    the email may have gone out all the same, it counts as sent, with a note in
-    ``last_error``: nobody gets it twice.
+    later sweep retries it until ``MAX_ATTEMPTS`` rather than dropping it. That
+    includes a reminder that may have gone out all the same: the mail service
+    knows it for the same email, so it arrives once. No sweep retries the booked
+    email, so there it counts as sent, with a note in ``last_error``, and staff
+    are told to check.
     """
     if dry_run:
         return SendResult(stage=stage, sent=False, reason="dry-run")
@@ -836,20 +846,25 @@ def send_confirmation_stage(
     try:
         # send_now, not send(): there is no Redis/RQ on Cloud Run, so the queue
         # path would fall back to inline anyway — this just says so plainly.
-        accepted = mailer_class(confirmation, stage).send_now()
+        with same_message(
+            f"event-confirmation:{row.pk}:{confirmation.starts_at.isoformat()}"
+        ):
+            accepted = mailer_class(confirmation, stage).send_now()
     except Exception as exc:  # noqa: BLE001 — recorded, retried on a later sweep
-        if may_have_gone_out(exc):
-            logger.warning(
-                "event confirmation may have gone out confirmation=%s stage=%s",
-                confirmation.id, stage, exc_info=True,
+        # An error in the log is what staff are emailed about (utils.error_monitor).
+        if may_have_gone_out(exc) and stage == EventConfirmation.STAGE_BOOKED:
+            logger.exception(
+                "Nobody knows whether the booked email arrived: event "
+                "confirmation=%s. Please check.",
+                confirmation.id,
             )
             now = timezone.now()
             EventConfirmationSend.objects.filter(pk=row.pk).update(
                 sent_at=now,
-                last_error=f"May have gone out, so not sent again: {exc}"[:2000],
+                last_error=f"{NO_ANSWER_NOTE} {exc}"[:2000],
                 updated_at=now,
             )
-            return SendResult(stage=stage, sent=True)
+            return SendResult(stage=stage, sent=True, unsure=True)
         logger.exception(
             "event confirmation send failed confirmation=%s stage=%s",
             confirmation.id, stage,
@@ -882,6 +897,19 @@ def send_confirmation_stage(
         confirmation.id, stage,
     )
     return SendResult(stage=stage, sent=True)
+
+
+def booked_email_unsure(confirmation: EventConfirmation) -> bool:
+    """Nobody knows whether the booked email arrived (``NO_ANSWER_NOTE``)."""
+    return (
+        EventConfirmationSend.objects.filter(
+            confirmation_id=confirmation.pk,
+            stage=EventConfirmation.STAGE_BOOKED,
+            sent_at__isnull=False,
+        )
+        .exclude(last_error="")
+        .exists()
+    )
 
 
 def build_cancellation_context(confirmation: EventConfirmation) -> dict:

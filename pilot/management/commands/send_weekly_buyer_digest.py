@@ -22,6 +22,7 @@ from django.core.management.base import BaseCommand, CommandError
 from pilot.buyer_digest import send_buyer_digest_for_tenant
 from pilot.models import WorkspaceProfile
 from tenants.models import Tenant
+from utils.send_once import HOW_TO_FINISH
 
 logger = logging.getLogger(__name__)
 
@@ -162,5 +163,5 @@ class Command(BaseCommand):
             raise CommandError(
                 f"{len(failed)} buyer digest(s) failed "
                 f"(tenant ids {', '.join(map(str, failed))}). Each error is in the "
-                "log. Start the job again to send only the ones that did not go out."
+                f"log. {HOW_TO_FINISH} with --tenant and --only-email."
             )

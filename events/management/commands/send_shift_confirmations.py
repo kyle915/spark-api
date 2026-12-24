@@ -18,8 +18,11 @@ Phase A — confirmation request (~T-24h):
   Somebody who already checked in is not asked.
   Deduped via `confirmation_requested_at` — stamped just before the BA is
   asked, so two runs cannot both ask, and taken back when no channel
-  (push, SMS, or email) got through, so the next run asks. BAs with no
-  reachable channel stay unstamped; Phase B still watches them.
+  (push, SMS, or email) got through, so the next run asks. That includes a
+  message without a clear answer from the text or mail service: the next run
+  looks for the text in Quo first, and gives the mail service the same email
+  again, so neither arrives twice. BAs with no reachable channel stay
+  unstamped; Phase B still watches them.
   A shift that moved to a later day is asked about again.
 
 Phase B — unconfirmed alert (morning-of):
@@ -66,14 +69,17 @@ logger = logging.getLogger(__name__)
 ALERT_GRACE = timedelta(hours=1)
 
 # Asked longer before the start than this: the shift has moved since, and the
-# question was about the old day.
+# question was about the old day. A run that asks further ahead (lead_hours)
+# adds this margin to it.
 OLD_QUESTION = timedelta(hours=36)
+OLD_QUESTION_MARGIN = timedelta(hours=10)
 
 
 def shifts_to_ask_about(now, lead_hours: int):
     """Booked shifts that start soon, whose ambassador was not asked yet."""
     from ambassadors.models import AmbassadorEvent
 
+    old = max(OLD_QUESTION, timedelta(hours=lead_hours) + OLD_QUESTION_MARGIN)
     return (
         AmbassadorEvent.objects.select_related(
             "event", "event__tenant", "event__timezone", "event__retailer",
@@ -82,7 +88,7 @@ def shifts_to_ask_about(now, lead_hours: int):
         .filter(
             active_event_q(),
             Q(confirmation_requested_at__isnull=True)
-            | Q(confirmation_requested_at__lt=F("event__start_time") - OLD_QUESTION),
+            | Q(confirmation_requested_at__lt=F("event__start_time") - old),
             is_approved=True,
             event__isnull=False,
             confirmed_at__isnull=True,
@@ -129,10 +135,10 @@ class Command(BaseCommand):
             _record_opt_out,
             is_opt_out_error,
             normalize_us_phone,
+            quo_has_text,
             quo_says_opted_out,
             send_quo_sms,
             sms_configured,
-            text_may_have_gone_out,
         )
         from events.models import EventConfirmation
         from jobboard.models import JobBoardBooking
@@ -140,7 +146,7 @@ class Command(BaseCommand):
         from staffing.cascade import _email_configured
         from staffing.rescue import mint_shift_confirm_token, shift_confirm_url
         from utils.db import write_through_a_drop
-        from utils.mailer import is_placeholder_recipient_email, may_have_gone_out
+        from utils.mailer import is_placeholder_recipient_email, same_message
         from utils.mobile_app import mobile_app_enabled
 
         lead_hours = max(1, int(opts["lead_hours"]))
@@ -218,7 +224,9 @@ class Command(BaseCommand):
                 unreachable += 1
                 continue
 
-            token = mint_shift_confirm_token(r.id, r.ambassador_id)
+            token = mint_shift_confirm_token(
+                r.id, r.ambassador_id, at=r.event.start_time - timedelta(days=2)
+            )
             confirm_url = shift_confirm_url(token)
 
             release_url = ""
@@ -301,60 +309,50 @@ class Command(BaseCommand):
 
             # 2) Quo SMS channel (primary path for field/web BAs with phones)
             if can_sms and phone:
-                sms_opted_out = False
+                first_ask = r.event.start_time - timedelta(hours=lead_hours)
                 try:
+                    sms_body = self._compose_sms(
+                        r.event, ambassador=amb, confirm_url=confirm_url
+                    )
                     if quo_says_opted_out(phone):
                         _record_opt_out(amb)
-                        sms_opted_out = True
-                except Exception:
+                    elif quo_has_text(phone, sms_body, first_ask):
+                        delivered = True  # by an earlier run that got no answer
+                    else:
+                        send_quo_sms(to=phone, body=sms_body)
+                        delivered = True
+                except Exception as exc:
+                    # No text goes out while Quo cannot be read.
+                    if is_opt_out_error(exc):
+                        _record_opt_out(amb)
                     logger.warning(
-                        "shift confirmation quo opt-out check failed amb=%s event=%s",
+                        "shift confirmation SMS failed amb=%s event=%s",
                         r.ambassador_id, r.event_id,
                         exc_info=True,
                     )
-                    sms_opted_out = True  # hold SMS when STOP cannot be checked
-
-                if not sms_opted_out:
-                    try:
-                        sms_body = self._compose_sms(
-                            r.event,
-                            ambassador=amb,
-                            confirm_url=confirm_url,
-                        )
-                        send_quo_sms(to=phone, body=sms_body)
-                        delivered = True
-                    except Exception as exc:
-                        if is_opt_out_error(exc):
-                            _record_opt_out(amb)
-                        logger.warning(
-                            "shift confirmation SMS failed amb=%s event=%s",
-                            r.ambassador_id, r.event_id,
-                            exc_info=True,
-                        )
-                        had_failure = True
-                        delivered = delivered or text_may_have_gone_out(exc)
+                    had_failure = True
 
             # 3) Email channel with 1-tap Confirm Shift & Need to Release links
             if can_email:
                 try:
-                    sent = self._send_confirmation_email(
-                        r,
-                        to_email=email,
-                        confirm_url=confirm_url,
-                        release_url=release_url,
-                    )
+                    with same_message(f"shift-confirm:{r.id}:{r.event.start_time}"):
+                        sent = self._send_confirmation_email(
+                            r,
+                            to_email=email,
+                            confirm_url=confirm_url,
+                            release_url=release_url,
+                        )
                     if sent:
                         delivered = True
                     else:
                         had_failure = True
-                except Exception as exc:
+                except Exception:
                     logger.warning(
                         "shift confirmation email failed amb=%s event=%s",
                         r.ambassador_id, r.event_id,
                         exc_info=True,
                     )
                     had_failure = True
-                    delivered = delivered or may_have_gone_out(exc)
 
             if delivered:
                 asked += 1
@@ -411,7 +409,10 @@ class Command(BaseCommand):
             ]
         alerted = 0
         if at_risk:
-            if self._send_alert(at_risk, dry=dry):
+            shifts = ",".join(f"{r.id}@{r.event.start_time}" for r in at_risk)
+            with same_message(f"unconfirmed-shifts:{shifts}"):
+                told = self._send_alert(at_risk, dry=dry)
+            if told:
                 alerted = len(at_risk)
             elif not dry:
                 write_through_a_drop(
@@ -538,11 +539,11 @@ class Command(BaseCommand):
 
     def _send_alert(self, rows, *, dry: bool) -> bool:
         """One digest email to the Ignite team listing every unconfirmed
-        row, grouped by event. Returns True when the email went out, or may
-        have (so the caller keeps its stamps); dry-run logs and returns
-        False. Never raises."""
+        row, grouped by event. Returns True when the email went out (so the
+        caller keeps its stamps); dry-run logs and returns False. Never
+        raises."""
         from ambassadors.queries import _shift_time_labels
-        from utils.mailer import Envelope, Mailer, may_have_gone_out
+        from utils.mailer import Envelope, Mailer
 
         try:
             from events.outbound_policy import apply_outbound_policy
@@ -585,9 +586,9 @@ class Command(BaseCommand):
                     em = (user.email if user else "") or ""
                     label = nm or em or f"BA #{r.ambassador_id}"
                     why = (
-                        "no reply to the confirmation push/SMS/email"
+                        "no reply to our text or email"
                         if r.confirmation_requested_at
-                        else "was never reached (no push device, SMS, or email)"
+                        else "was never reached (no text or email got through)"
                     )
                     lines.append(f"    - {label}" + (f" <{em}>" if em else "") + f" — {why}")
                 lines.append("")
@@ -630,6 +631,6 @@ class Command(BaseCommand):
                     )
 
             return _UnconfirmedAlertMailer().send_now() is not False
-        except Exception as exc:
+        except Exception:
             logger.exception("unconfirmed-shift alert email failed")
-            return may_have_gone_out(exc)
+            return False

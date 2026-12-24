@@ -10,12 +10,14 @@ Times in the plans are UTC, so a job runs an hour later on the clock in summer.
 
 ## Before the first group
 
-1. Deploy: the live server must know a job's settings before Google sends them.
+1. Deploy: the live server must know a job's settings before Google sends them. Do it just after a ten-minute run (minutes 1, 11, 21 and so on), and not on a Monday morning or on the 1st. For a few minutes both versions run, and the old one does not see which messages the new one wrote down.
 2. Bring the workflow files to `main` too, before January 1, 2027. GitHub starts schedules from `main` only. Until then the monthly client emails would still go out on the 1st, and the jobs the owner stopped still start. This must print nothing:
 
    ```
    git fetch origin && git grep -n "^    - cron:" origin/main -- .github/workflows/send-scheduled-client-reports.yml .github/workflows/monthly-executive-snapshot.yml .github/workflows/daily-retail-rollup.yml .github/workflows/sync-tenant-to-sheet-incremental.yml
    ```
+
+   Three more retired jobs keep their schedule on `main` until all of GitHub's schedules go: `activation-autopilot`, `recap-nudges` and `daily-payment-notifications`. They still start as they do today.
 3. Before `shifts`, check that quiet hours are on for the live server. This prints that one setting and must say `['true']`:
 
    ```
@@ -59,9 +61,15 @@ gh workflow run sync-cloud-scheduler.yml --ref develop -f group=shifts -f action
 
 After `shifts` starts, open the link in the first "are you still coming?" message in a private browser window. It must show a page about the shift, not Spark's sign-in.
 
-Start `health` a day after the others. It would report a job that is not running yet.
+A job that has never run is not reported by itself. So the day after each group starts, open System health in Spark and check that each of its jobs shows a run. For `monthly`, do that on the 2nd.
+
+Start `health` a day after the others. It would report a job that is not running yet. First look in System health for `send-scheduled-client-reports` and `send-monthly-executive-snapshots`. The version before this one counted a practice run as a run. If one of them shows a run while `monthly` is off, staff would get an email about it every day, starting a month after that run. Delete that job's `CronRun` row in the database first. Practice runs of this version are not counted.
 
 The version before this one kept no record of the weekly and monthly emails. So in the week this version goes live, do not start one of those jobs by hand: it could send a second copy.
+
+### If this version is taken back
+
+The version before this one does not read what this one wrote down, so some messages can go out a second time: the backup alerts of shifts that are under way (the old version also asks backup ambassadors by itself), and the weekly and monthly emails of the current week or month. So first pause the groups `shifts`, `staff`, `clients` and `monthly`, take the version back, and start them again just after a ten-minute run and not on a Monday or the 1st. That does not stop GitHub's schedules, which can start most of the same jobs: while they are still on, disable `shift-ops-tick.yml` and the weekly email workflows on GitHub for that time too.
 
 ## Two groups wait for the owner
 

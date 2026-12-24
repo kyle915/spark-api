@@ -1,19 +1,21 @@
 """One scheduled message, once: what is written down, and what is taken back."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import threading
 from typing import Any
 from unittest import mock
 
 from django.db import connection
+from django.test import override_settings
 import pytest
 import requests
 from resend.exceptions import ResendError
 
 from utils import send_once as once
 from utils.abuse.models import AuditLogEntry
-from utils.mailer import _send_with_retry, may_have_gone_out
+from utils.mailer import Envelope, Mailer, _send_with_retry, may_have_gone_out, same_message
 from utils.tests.db_drop import end_this_connection
+from utils.tests.mail_service import mail_service
 
 pytestmark = pytest.mark.django_db
 
@@ -28,6 +30,13 @@ def _no_answer(cause: Exception) -> Exception:
         except Exception as exc:  # noqa: BLE001
             return exc
     raise AssertionError("the send should have failed")
+
+
+def _claimed(*keys: str) -> list[AuditLogEntry]:
+    entries = [once.claim(KIND, key) for key in keys]
+    claimed = [entry for entry in entries if entry is not None]
+    assert len(claimed) == len(keys)
+    return claimed
 
 
 def _refused() -> requests.ConnectionError:
@@ -66,15 +75,29 @@ def test_a_refused_message_is_sent_by_the_next_run():
     assert once.send_once(KIND, "k", lambda: True) == once.SENT
 
 
-def test_a_message_refused_again_and_again_keeps_one_record():
-    for tries in (1, 2, 3):
-        entry = once.claim(KIND, "k", tries=3)
-        assert entry is not None
-        assert once.already_sent(KIND, "k")
-        assert once.tries_used(entry) == tries
-        once.release(entry, "Refused.")
-    assert once.claim(KIND, "k", tries=3) is None
-    # Without a limit the next run may always try.
+def _at(minutes: float):
+    """The clock, this long after noon."""
+    noon = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+    return mock.patch(
+        "utils.send_once.timezone.now", return_value=noon + timedelta(minutes=minutes)
+    )
+
+
+def test_the_tries_of_a_refused_message_are_spread_over_two_hours():
+    """A job every ten minutes, and a mail service that is down all afternoon."""
+    tried = []
+    for minute in range(0, 400, 10):
+        with _at(minute):
+            entry = once.claim(KIND, "k", waits=once.RETRY_WAITS)
+            if entry is not None:
+                assert once.already_sent(KIND, "k")
+                tried.append(minute)
+                assert once.tries_used(entry) == len(tried)
+                assert once.is_last_try(entry, once.RETRY_WAITS) is (minute == 120)
+                once.release(entry, "Refused.")
+            assert once.will_be_tried_again(KIND, "k", once.RETRY_WAITS) is (minute < 120)
+    assert tried == [0, 10, 30, 60, 120]
+    # Without waits the next run may always try.
     assert once.claim(KIND, "k") is not None
     assert AuditLogEntry.objects.filter(kind=KIND).count() == 1
 
@@ -97,15 +120,142 @@ def test_nobody_to_send_to_is_not_written_down_as_sent():
     assert not once.already_sent(KIND, "k")
 
 
-def test_no_answer_after_sending_is_never_sent_again():
-    lost = _no_answer(requests.ReadTimeout("Read timed out."))
-    assert may_have_gone_out(lost)
-    with pytest.raises(ResendError):
-        once.send_once(KIND, "k", mock.Mock(side_effect=lost))
-    again = mock.Mock(return_value=True)
-    assert once.send_once(KIND, "k", again) == once.ALREADY_SENT
-    again.assert_not_called()
-    assert "may have gone out" in AuditLogEntry.objects.get(kind=KIND).detail
+class _Report(Mailer):
+    """An email that says when it was written, as many of ours do."""
+
+    def __init__(self, text="Report", to="c@shopper-test.co"):
+        self.text, self.to = text, to
+
+    def envelope(self) -> Envelope:
+        return Envelope(subject="Report", html=self.text, to_emails=[self.to])
+
+
+@pytest.mark.parametrize("second_text", ["Report", "Report, one minute later"])
+@pytest.mark.parametrize("took_it", [True, False])
+def test_an_email_without_an_answer_is_sent_again_but_arrives_once(took_it, second_text):
+    with mail_service() as mail:
+        mail.down, mail.takes_it = True, took_it
+        with pytest.raises(ResendError) as caught:
+            once.send_once(KIND, "k", _Report().send_now)
+        assert may_have_gone_out(caught.value)
+        assert not once.already_sent(KIND, "k")
+        assert "may have gone out" in AuditLogEntry.objects.get(kind=KIND).detail
+        assert len(mail.inbox) == took_it
+
+        mail.down = False
+        assert once.send_once(KIND, "k", _Report(second_text).send_now) == once.SENT
+        assert len(mail.inbox) == 1
+        assert len(set(mail.asked)) == 1
+        assert once.send_once(KIND, "k", _Report().send_now) == once.ALREADY_SENT
+
+
+def test_staff_hear_that_an_earlier_try_was_taken(caplog):
+    """Our words changed, so the mail service says no instead of yes."""
+    with mail_service() as mail:
+        mail.down = mail.takes_it = True
+        with pytest.raises(ResendError):
+            once.send_once(KIND, "k", _Report("one").send_now)
+        mail.down = False
+        once.send_once(KIND, "k", _Report("two").send_now)
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert "Check in Resend" in record.getMessage()
+    assert "shopper-test" not in record.getMessage()
+
+
+def test_a_refused_email_is_a_new_one_the_next_time():
+    """The mail service could keep its "no" under the old key."""
+    with mail_service() as mail:
+        mail.refuses = True
+        with pytest.raises(ResendError):
+            once.send_once(KIND, "k", _Report().send_now)
+        mail.refuses = False
+        assert once.send_once(KIND, "k", _Report().send_now) == once.SENT
+        assert len(set(mail.asked)) == 2
+
+
+def test_an_email_that_was_unsure_and_then_refused_stays_the_same_one():
+    with mail_service() as mail:
+        mail.down = mail.takes_it = True
+        with pytest.raises(ResendError):
+            once.send_once(KIND, "k", _Report().send_now)
+        mail.down, mail.refuses = False, True
+        with pytest.raises(ResendError):
+            once.send_once(KIND, "k", _Report().send_now)
+        mail.refuses = False
+        assert once.send_once(KIND, "k", _Report().send_now) == once.SENT
+        assert len(mail.inbox) == 1
+
+
+@pytest.mark.parametrize("reminder", [False, True])
+def test_after_a_day_an_unsure_message_ends_with_an_error(caplog, reminder):
+    """The mail service forgets the key, so a second copy could arrive."""
+    with mail_service() as mail:
+        mail.down = True
+        with _at(0), pytest.raises(ResendError):
+            once.send_once(KIND, "k", _Report().send_now)
+        mail.down = False
+        caplog.clear()
+        with _at(24 * 60):
+            entry = once.claim(KIND, "k", repeat_after_a_day=reminder)
+    assert (entry is not None) is reminder
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert ["Nobody knows" in e for e in errors] == ([] if reminder else [True])
+    # Said once, and never sent again.
+    if not reminder:
+        with _at(24 * 60 + 10):
+            assert once.claim(KIND, "k") is None
+        assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+
+def test_one_email_about_other_people_is_another_email():
+    with mail_service() as mail:
+        mail.down = mail.takes_it = True
+        entries = _claimed("a", "b")
+        with pytest.raises(ResendError):
+            once.send_claimed(entries, _Report("a and b").send_now)
+        mail.down = False
+        # The same two again: the same email.
+        entries = _claimed("a", "b")
+        assert once.send_claimed(entries, _Report("a and b").send_now) == once.SENT
+        assert len(mail.inbox) == 1
+
+        mail.down = mail.takes_it = True
+        with pytest.raises(ResendError):
+            once.send_claimed(_claimed("c"), _Report("c").send_now)
+        mail.down = False
+        entries = _claimed("c", "d")
+        assert once.send_claimed(entries, _Report("c and d").send_now) == once.SENT
+        assert [m["html"] for m in mail.inbox] == ["a and b", "c", "c and d"]
+
+
+def test_two_emails_about_one_message_and_an_alert_are_all_sent():
+    from utils.error_monitor import _email_staff
+
+    with mail_service() as mail, override_settings(
+        BACKEND_ERROR_ALERT_EMAILS=["ops@shopper-test.co"]
+    ):
+        with same_message("k"):
+            _Report("x", to="one@shopper-test.co").send_now()
+            _Report("y", to="two@shopper-test.co").send_now()
+            _email_staff("Error", "first")
+            _email_staff("Error", "second")
+        # Outside of it, every email is its own.
+        _Report("x", to="one@shopper-test.co").send_now()
+    assert len(mail.inbox) == 5
+
+
+def test_the_same_key_still_being_handled_is_not_an_answer():
+    busy = ResendError(
+        code=409, error_type="concurrent_idempotent_requests",
+        message="Same key in progress.", suggested_action="",
+    )
+    with (
+        mock.patch("utils.mailer.resend.Emails.send", side_effect=busy),
+        pytest.raises(ResendError) as caught,
+        same_message("k"),
+    ):
+        _send_with_retry({"to": ["c@d.co"]})
+    assert may_have_gone_out(caught.value)
 
 
 @pytest.mark.parametrize("cause", [requests.ConnectTimeout("no route"), None])

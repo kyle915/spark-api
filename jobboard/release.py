@@ -617,6 +617,10 @@ def _dispatch_urgent_escalation(target: ReleaseTarget, reason: str, hours_until:
     )
 
 
+def user_of(ambassador_id: int | None):
+    return Ambassador.objects.filter(pk=ambassador_id).values_list("user_id", flat=True)
+
+
 def execute_shift_release(
     release_token: str,
     *,
@@ -741,11 +745,7 @@ def execute_shift_release(
         if target.event is not None:
             spot_reopened = True
             # A shift that was not booked on the board has no booking row here.
-            released_by_id = (
-                Ambassador.objects.filter(pk=amb_id)
-                .values_list("user_id", flat=True)
-                .first()
-            )
+            released_by_id = user_of(amb_id).first()
             try:
                 os_row = OpenShift.objects.create(
                     event=target.event,

@@ -15,6 +15,7 @@ import jwt
 import pytest
 from asgiref.sync import async_to_sync
 from cryptography.hazmat.primitives.asymmetric import rsa
+from django.http import HttpResponse, JsonResponse
 from django.test import AsyncClient, Client, RequestFactory
 
 from digest import cron_core, cron_google_auth
@@ -86,8 +87,9 @@ def _post(path, **headers):
     return Client().post(path, headers={"Authorization": f"Bearer {_token()}", **headers})
 
 
+@pytest.mark.django_db(transaction=True)
 def test_a_google_signed_request_is_let_in_and_recorded():
-    assert _get(_token()).status_code == 200
+    assert _post(OPEN).status_code == 200
     assert CronRun.objects.filter(name="auto-clock-out").count() == 1
 
 
@@ -212,6 +214,79 @@ def test_a_practice_run_is_not_the_last_run(path):
     assert CronRun.objects.exists()
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        ("clock-links?action=list", 200),
+        ("refresh-product-knowledge?action=list", 200),
+        ("sales-assist?action=status", 200),
+        ("read-recap-receipts?find_merchant=Sample", 200),
+        ("read-recap-receipts?date_from=bad", 400),
+        # The setting that makes it real is left out.
+        ("clock-links?action=sync", 200),
+        ("generate-brand-insights", 200),
+        ("generate-weekly-client-summaries", 200),
+        ("tag-recap-photos", 200),
+        ("reconcile-tracker-rows", 200),
+        ("geocode-account-map", 200),
+        ("audit-tenant-onboarding?execute=false", 200),
+        ("sales-assist?action=renewals", 200),
+    ],
+)
+def test_a_look_or_a_practice_run_does_not_make_a_job_look_alive(path, status):
+    """A job that stopped would be reported a day or a week later."""
+    key = {"X-Cron-Secret": "header-key"}
+    path, _, query = f"/internal/cron/{path}".partition("?")
+    assert Client().post(f"{path}?{query}", headers=key).status_code == status
+    assert not CronRun.objects.exists()
+    form = dict(setting.split("=") for setting in query.split("&") if setting)
+    assert Client().post(path, form, headers=key).status_code == status
+    assert not CronRun.objects.exists()
+
+
+@pytest.mark.parametrize("url", PLANNED)
+def test_opening_a_job_in_a_browser_is_not_a_run(url):
+    request = RequestFactory().get(url)
+    cron_core.mark_checked(request)
+    assert not cron_core.job_ran(request, JsonResponse({"ok": True}))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Only looks, and emails what it found.
+        "audit-tenant-onboarding?execute=false&notify=true",
+        "audit-brand-group-sheet-config",
+        # The server's own setting holds the drafts back.
+        "sales-assist?action=renewals&mode=due&apply=true",
+        "geocode-account-map?execute=true&limit=50",
+        "generate-brand-insights?dry_run=false",
+        "clock-links?action=sync&apply=true",
+    ],
+)
+def test_a_planned_run_counts_whatever_it_changes(path):
+    answer = Client().post(f"/internal/cron/{path}", headers={"X-Cron-Secret": "header-key"})
+    assert answer.status_code == 200, answer.content
+    assert CronRun.objects.get().name == path.partition("?")[0]
+
+
+def test_a_run_that_failed_counts():
+    request = RequestFactory().post("/internal/cron/shift-sms")
+    cron_core.mark_checked(request)
+    assert cron_core.job_ran(request, JsonResponse({"ok": False}, status=500))
+    assert cron_core.job_ran(request, HttpResponse("not JSON", status=502))
+
+
+def test_a_stranger_cannot_cause_an_error_with_a_huge_form():
+    """Django refuses to read it, logs an error, and staff get an email."""
+    form = {f"field{n}": "1" for n in range(1001)}
+    for token in ("made-up", _token(key=OTHER_KEY)):
+        answer = Client().post(OPEN, form, headers={"Authorization": f"Bearer {token}"})
+        assert answer.status_code == 401
+
+
 def test_only_the_mark_itself_opens_the_door():
     request = RequestFactory().post("/internal/cron/shift-sms")
     for forged in (True, "object", object(), cron_core.mark_checked):
@@ -245,7 +320,9 @@ def test_the_token_opens_a_job_with_its_exact_settings_only(monkeypatch, url):
         *([*settings, twice] for twice in settings),
     ):
         assert not allowed(asked.post(f"{path}?{'&'.join(wrong)}")), wrong
-    assert not allowed(asked.post(url, {"tenant_id": "1"}))
+    signed = {"Authorization": f"Bearer {_token()}"}
+    assert cron_google_auth.google_signed(asked.post(url, headers=signed))
+    assert not cron_google_auth.google_signed(asked.post(url, {"tenant_id": "1"}, headers=signed))
     assert not allowed(asked.post(f"{path}/?{query}"))
 
 

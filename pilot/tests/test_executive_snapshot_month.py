@@ -158,16 +158,25 @@ class TestExecutiveSnapshotMonth(ClientAccessCase):
         self._run()
         assert self._names() == []
 
-    def test_a_snapshot_that_may_have_gone_out_is_not_sent_again(self, caplog):
+    def test_a_snapshot_without_an_answer_is_sent_again_as_the_same_one(self, caplog):
         no_answer = TimeoutError("no answer")
         setattr(no_answer, "may_have_gone_out", True)
         self.answers = {self.brand_a.name: no_answer}
-        self._run()
+        with pytest.raises(CommandError, match=str(self.brand_a.id)):
+            self._run()
         assert len(self._names()) == 2
         # An error is what staff are emailed about.
         assert [r for r in caplog.records if r.levelname == "ERROR"]
         config = ExecutiveSnapshotConfig.objects.get(tenant=self.brand_a)
         assert "may not have arrived" in config.last_send_error
+        assert config.last_sent_month == ""
+        # Google starts the job again after a minute. That the mail service takes
+        # it for the same email is tested in utils/tests/test_send_once.py.
+        self.answers = {}
+        self._run()
+        assert self._names() == [self.brand_a.name]
+        config.refresh_from_db()
+        assert (config.last_send_error, config.last_sent_month) == ("", "2026-03")
         self._run()
         assert self._names() == []
 

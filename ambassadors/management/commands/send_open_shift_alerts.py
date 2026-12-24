@@ -8,8 +8,9 @@ every eligible BA inline would stall the drop mutation. Each person hears
 about an OpenShift once: that is written down before the message goes
 (`utils.send_once`), so a run that stops halfway is finished by the next one.
 `notified_at` is stamped after the sweep; it stays empty while someone's
-message was refused, so the next run tries that person again, three times at
-most.
+message was refused or got no answer. A later run then tries that person again,
+five times over two hours (`RETRY_WAITS`), and an error is logged when that did
+not help. An earlier message that may have arrived is not sent a second time.
 
 A shift on a cancelled or deleted event is offered to nobody. Before each
 person the shift is looked up again: once somebody has it, it is called off or
@@ -18,7 +19,8 @@ the night begins, the offers stop.
 Eligibility mirrors the `myOpenShifts` board: future, unclaimed, brand the
 BA has worked with, not the dropper, not already on the event, and a login
 that was not removed. A person can have two profiles with one phone number, so
-the number decides who the dropper, the booked and the already told are. When the event has coordinates, a proximity gate
+the number decides who the dropper, the booked and the already told are, and
+the email goes to the first real address on any of them. When the event has coordinates, a proximity gate
 (same radius as the new-gig-nearby push) keeps it relevant; otherwise the
 whole worked-with-brand pool is alerted, capped per shift. Respects the
 BA's "gigs" push preference (kind="open_shift" → gigs category).
@@ -38,6 +40,7 @@ Usage::
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 import logging
 import time
@@ -135,10 +138,19 @@ class Command(BaseCommand):
             NEUTRAL_SORT_SCORE,
             reliability_for_users,
         )
-        from ambassadors.shift_sms import MAX_SEND_ATTEMPTS, _event_zone, quiet_now
+        from ambassadors.shift_sms import _event_zone, quiet_now
         from staffing.cascade import _send_email_fail_open, _send_sms_fail_open
         from utils.ambassador_sign_in import SUPPORT_TEXT_NUMBER
-        from utils.send_once import claim, release, tries_used
+        from utils.mailer import valid_recipient_emails
+        from utils.send_once import (
+            RETRY_WAITS,
+            claim,
+            is_last_try,
+            not_sure,
+            release,
+            sending,
+            will_be_tried_again,
+        )
 
         try:
             from ambassadors.staffing import _haversine_miles
@@ -218,9 +230,14 @@ class Command(BaseCommand):
                 reverse=True,
             )
 
+            same_person: dict[int, list[Any]] = {}
+            for amb, offer_key in candidates:
+                same_person.setdefault(offer_key, []).append(amb)
+
             sent_this = 0
             told_before = 0
             refused_this = 0
+            given_up = 0
             try_again = False
             capped = False
             told: set[int] = set()
@@ -260,29 +277,30 @@ class Command(BaseCommand):
                     ):
                         try_again = True
                         break
-                    notice = claim(
-                        "open_shift_alert",
-                        f"{os_row.pk}:{offer_key}",
-                        tenant_id=ev.tenant_id,
-                        tries=MAX_SEND_ATTEMPTS,
-                    )
-                    if notice is None:  # told, or refused too often
+                    message = ("open_shift_alert", f"{os_row.pk}:{offer_key}")
+                    notice = claim(*message, tenant_id=ev.tenant_id, waits=RETRY_WAITS)
+                    if notice is None:  # told, waiting for the next try, or given up
                         told_before += 1
+                        try_again |= will_be_tried_again(
+                            *message, RETRY_WAITS, tenant_id=ev.tenant_id
+                        )
                         continue
 
-                has_push = amb.user_id in device_user_ids
+                profiles = same_person[offer_key]
+                on_app = next((p for p in profiles if p.user_id in device_user_ids), None)
+                about = notice.params if notice is not None else {}
                 delivered = False
                 refused = False
                 unsure = False
 
-                if has_push:
+                if on_app is not None:
                     if dry_run:
                         delivered = True
                         push_sent += 1
                     else:
                         try:
                             sent_count = _send_push_to_user_sync(
-                                amb.user_id,
+                                on_app.user_id,
                                 title="Open shift available",
                                 body=f"{body} Tap to grab it before it's gone.",
                                 data={
@@ -310,6 +328,7 @@ class Command(BaseCommand):
                         or f"BA #{amb.id}"
                     )
                     sms_body = f"Ignite Open Shift ({tenant_name}): {body} {by_text}"
+                    asked_at = timezone.now()
                     sms_res = _send_sms_fail_open(
                         phone=getattr(amb, "phone", None),
                         recipient_label=ba_label,
@@ -317,54 +336,89 @@ class Command(BaseCommand):
                         role="open_shift_fallback",
                         now_iso=now_iso,
                         dry_run=dry_run,
-                        ambassador=amb,
+                        # A STOP on any of the profiles is for the number.
+                        ambassador=next((p for p in profiles if p.sms_opt_out), amb),
+                        maybe_sent=(
+                            (about["text"], datetime.fromisoformat(about["text_at"]))
+                            if "text" in about
+                            else None
+                        ),
                     )
                     unsure = bool(sms_res.get("may_have_gone_out"))
-                    # A text that may have arrived is not followed by an email.
-                    # After a server error it most likely did not arrive.
-                    if sms_res.get("status") in {"sent", "dry_run"} or (
-                        unsure and not sms_res.get("answered")
-                    ):
+                    if unsure:
+                        about = {"text": sms_body, "text_at": asked_at.isoformat()}
+                    if sms_res.get("status") in {"sent", "dry_run"}:
                         delivered = True
                         sms_sent += 1
-                    elif sms_res.get("status") in {"failed", "held_opt_out_unknown"}:
+                    elif sms_res.get("status") in {
+                        "failed", "held_opt_out_unknown", "held_maybe_sent"
+                    }:
                         refused = True
 
-                    to_email = (getattr(amb.user, "email", None) or "").strip()
-                    if not delivered and to_email:
-                        email_res = _send_email_fail_open(
-                            to_email=to_email,
-                            subject=f"Open shift available — {venue} ({tenant_name})",
-                            body=(
-                                f"Hi {getattr(amb.user, 'first_name', None) or 'there'},\n\n"
-                                f"{body} {by_text}\n\n"
-                                "— Ignite Productions"
-                            ),
-                            role="open_shift_fallback",
-                            now_iso=now_iso,
-                            dry_run=dry_run,
-                        )
-                        if email_res.get("status") in {"sent", "dry_run"} or email_res.get(
-                            "may_have_gone_out"
-                        ):
+                    reader, to_email = next(
+                        (
+                            (p, address)
+                            for p in profiles
+                            for address in valid_recipient_emails(
+                                [getattr(p.user, "email", None) or ""]
+                            )
+                        ),
+                        (amb, ""),
+                    )
+                    # A text that got no answer is not followed by an email: it
+                    # may still arrive. After a server error it most likely won't.
+                    still_coming = unsure and not sms_res.get("answered")
+                    if not delivered and not still_coming and to_email:
+                        with sending(notice) if notice is not None else nullcontext():
+                            email_res = _send_email_fail_open(
+                                to_email=to_email,
+                                subject=f"Open shift available — {venue} ({tenant_name})",
+                                body=(
+                                    f"Hi {getattr(reader.user, 'first_name', None) or 'there'},\n\n"
+                                    f"{body} {by_text}\n\n"
+                                    "— Ignite Productions"
+                                ),
+                                role="open_shift_fallback",
+                                now_iso=now_iso,
+                                dry_run=dry_run,
+                            )
+                        if email_res.get("status") in {"sent", "dry_run"}:
                             delivered = True
                             email_sent += 1
+                        elif email_res.get("may_have_gone_out"):
+                            unsure = True
                         elif email_res.get("status") == "failed":
                             refused = True
 
-                if delivered or unsure:
+                if delivered:
                     sent_this += 1
                     continue
-                if notice is not None:
+                if notice is None:
+                    continue
+                if unsure:
+                    not_sure(notice, **{k: about[k] for k in ("text", "text_at") if k in about})
+                else:
                     release(notice, "Nothing went out.")
-                    if refused:
-                        refused_this += 1
-                        try_again |= tries_used(notice) < MAX_SEND_ATTEMPTS
+                if unsure or refused:
+                    refused_this += 1
+                    if is_last_try(notice, RETRY_WAITS):
+                        given_up += 1
+                    else:
+                        try_again = True
 
             if capped:
                 logger.info(
                     "open-shift alert capped at %s for open_shift=%s (pool larger)",
                     max_per_shift, os_row.id,
+                )
+            if given_up:
+                # Staff get this one by email (utils.error_monitor).
+                logger.error(
+                    "Open shift %s: %s people could not be told about it in %s tries,"
+                    " or nobody knows whether they were. Look for somebody by hand.",
+                    os_row.pk,
+                    given_up,
+                    len(RETRY_WAITS) + 1,
                 )
             if not dry_run and not try_again:
                 os_row.notified_at = now

@@ -22,9 +22,12 @@ from ambassadors.draft_reminders import send_walkup_draft_reminders
 from ambassadors.models import WalkupRecapDraft
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events.models import State, TimeZone
+from utils.tests.mail_service import mail_service, no_answer
 
 CRON_URL = "/internal/cron/walkup-draft-reminders"
 VALID_SECRET = "test-cron-secret-value-only-for-tests"
+NO_ANSWER = no_answer()
+setattr(NO_ANSWER, "may_have_gone_out", True)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -45,6 +48,7 @@ class TestWalkupDraftReminders(AmbassadorsGraphQLTestCase):
             email="ba-reminder@test.com",
             role=self.roles["ambassador"],
         )
+        self.user = ba_user
         self.ba = self.create_ambassador(ba_user)
         etype = self.create_event_type("Retail Sampling", self.tenant)
         self.event = self.create_event(
@@ -163,12 +167,24 @@ class TestWalkupDraftReminders(AmbassadorsGraphQLTestCase):
         draft.refresh_from_db()
         return asked, draft.reminder_sent_at is not None
 
-    def test_a_reminder_that_may_have_gone_out_is_not_sent_again(self):
-        unsure = TimeoutError("no answer")
-        setattr(unsure, "may_have_gone_out", True)
-        assert self._tries(unsure, runs=3) == (1, True)
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_a_reminder_without_an_answer_is_sent_again_and_arrives_once(self, took_it):
+        self.user.email = "ba-reminder@shopper-test.co"
+        self.user.save(update_fields=["email"])
+        draft = self._draft()
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, took_it
+            assert self._run(send_email=None)["failed"] == 1
+            draft.refresh_from_db()
+            assert draft.reminder_sent_at is None
+            mail.down = False
+            assert self._run(send_email=None)["sent"] == 1
+            self._run(send_email=None)
+            assert mail.to() == [self.user.email]
+        draft.refresh_from_db()
+        assert draft.reminder_sent_at is not None
 
-    @pytest.mark.parametrize("answer", [False, ConnectionRefusedError()])
+    @pytest.mark.parametrize("answer", [False, ConnectionRefusedError(), NO_ANSWER])
     def test_a_refused_reminder_is_tried_three_times(self, answer, caplog):
         assert self._tries(answer, runs=2) == (2, False)
         assert not [r for r in caplog.records if r.levelname == "ERROR"]

@@ -5,9 +5,9 @@ still sitting in ``WalkupRecapDraft`` gets a single email a few hours
 later linking the standing check-in on the client host, where the same
 draft restores. Filed recaps never trigger it, an empty draft never
 triggers it, and ``reminder_sent_at`` stamps the one send so hourly
-cron runs cannot repeat it. A reminder the mail service refused is tried
-again by the next run, ``MAX_TRIES`` times in all; one that may have gone out
-is not. With TEXT_QUIET_HOURS_ENABLED it waits from 9 PM to 8 AM where the
+cron runs cannot repeat it. A reminder the mail service refused or did not
+answer is tried again by the next run, ``MAX_TRIES`` times in all, as the same
+message, so it arrives once at most. With TEXT_QUIET_HOURS_ENABLED it waits from 9 PM to 8 AM where the
 shift was.
 """
 
@@ -114,7 +114,7 @@ def send_walkup_draft_reminders(
     from recaps.filed import custom_filed_q, legacy_filed_q
     from recaps.models import CustomRecap, Recap
     from utils.mailer import may_have_gone_out, valid_recipient_emails
-    from utils.send_once import claim, release, tries_used
+    from utils.send_once import claim, not_sure, release, sending, tries_used
 
     now = now or timezone.now()
     grace_hours = max(0, int(grace_hours))
@@ -295,32 +295,38 @@ def send_walkup_draft_reminders(
             notice = claim(
                 "walkup_draft_reminder", str(draft.id), tenant_id=event.tenant_id
             )
+            if notice is None:  # it may have arrived, too long ago to try again
+                counts["skipped_already_sent"] += 1
+                continue
+            unsure = False
             try:
-                refused = (
-                    send(to_email=emails[0], subject=subject, body_html=body_html)
-                    is False
-                )
-                failed = refused
+                with sending(notice):
+                    failed = (
+                        send(to_email=emails[0], subject=subject, body_html=body_html)
+                        is False
+                    )
             except Exception as exc:  # noqa: BLE001 — one BA must not abort the run
-                failed, refused = True, not may_have_gone_out(exc)
+                failed, unsure = True, may_have_gone_out(exc)
                 logger.warning(
                     "walk-up draft reminder failed draft=%s", draft.id, exc_info=True
                 )
             if failed:
                 counts["failed"] += 1
-                if refused and notice is not None:
+                if unsure:
+                    not_sure(notice)
+                else:
                     release(notice, "Not accepted by the mail service.")
-                    if tries_used(notice) < MAX_TRIES:
-                        WalkupRecapDraft.objects.filter(
-                            id=draft.id, reminder_sent_at=claim_ts
-                        ).update(reminder_sent_at=None)
-                    else:
-                        # Staff get this one by email (utils.error_monitor).
-                        logger.error(
-                            "Gave up on the reminder for recap draft %s after %s tries.",
-                            draft.id,
-                            MAX_TRIES,
-                        )
+                if tries_used(notice) < MAX_TRIES:
+                    WalkupRecapDraft.objects.filter(
+                        id=draft.id, reminder_sent_at=claim_ts
+                    ).update(reminder_sent_at=None)
+                else:
+                    # Staff get this one by email (utils.error_monitor).
+                    logger.error(
+                        "Gave up on the reminder for recap draft %s after %s tries.",
+                        draft.id,
+                        MAX_TRIES,
+                    )
                 continue
             counts["sent"] += 1
 

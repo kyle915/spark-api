@@ -31,7 +31,7 @@ from pilot.permissions import ResolvedWorkspaceAccess, log_workspace_audit
 from pilot.report_mail import over_daily_limit
 from tenants.models import Tenant, parse_recipient_emails
 from utils.mailer import may_have_gone_out
-from utils.send_once import ALREADY_SENT, SENT, NotAccepted, send_once
+from utils.send_once import ALREADY_SENT, NO_ANSWER_NOTE, SENT, NotAccepted, send_once
 
 logger = logging.getLogger(__name__)
 
@@ -941,7 +941,7 @@ def send_executive_snapshot_email(
         pdf_bytes=pdf_bytes,
         pdf_filename=filename,
     )
-    note = ""
+    note = "Mail provider did not accept delivery."
     try:
         if override_email:
             sent = mailer.send_now()
@@ -966,15 +966,16 @@ def send_executive_snapshot_email(
         # A person who pressed Send (always with ``force``) reads the error instead.
         if override_email or force or not may_have_gone_out(exc):
             raise
+        # The next run of the day sends it as the same email: no second copy.
         logger.exception("Executive Snapshot may have gone out, tenant=%s", tenant.id)
-        sent, note = True, "The mail service did not answer, so it may not have arrived."
+        sent, note = False, NO_ANSWER_NOTE
     now = timezone.now()
     if sent is True:
         if not override_email:
             cfg.last_sent_at = now
             cfg.last_sent_month = month_key
             cfg.last_send_status = "sent"
-            cfg.last_send_error = note
+            cfg.last_send_error = ""
             cfg.save(
                 update_fields=[
                     "last_sent_at",
@@ -994,7 +995,7 @@ def send_executive_snapshot_email(
 
     if not override_email:
         cfg.last_send_status = "failed"
-        cfg.last_send_error = "Mail provider did not accept delivery."
+        cfg.last_send_error = note
         cfg.save(update_fields=["last_send_status", "last_send_error", "updated_at"])
     return {
         "status": "failed",

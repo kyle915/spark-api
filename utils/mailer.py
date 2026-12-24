@@ -1,5 +1,9 @@
 import base64
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import datetime
+import hashlib
 import logging
 import mimetypes
 import re
@@ -425,6 +429,36 @@ def may_have_gone_out(exc: BaseException) -> bool:
     )
 
 
+# Resend knows a key for 24 hours. Up to this long after the first try, a second
+# one under the same key cannot become a second copy.
+SAME_MESSAGE_FOR = datetime.timedelta(hours=23)
+
+# What ``same_message`` was given: the message now being sent.
+_message_key: ContextVar[str] = ContextVar("mail_message_key", default="")
+
+
+@contextmanager
+def same_message(key: str) -> Iterator[None]:
+    """An email sent in here is this one message, whichever run sends it.
+
+    A later run may then send it again when nobody knows whether the first one
+    arrived: within ``SAME_MESSAGE_FOR`` Resend does not deliver it twice.
+    """
+    token = _message_key.set(key)
+    try:
+        yield
+    finally:
+        _message_key.reset(token)
+
+
+def _idempotency_key(params, kind: str) -> str:
+    key = _message_key.get()
+    if not key:
+        return f"spark-{uuid.uuid4()}"
+    to = ",".join(sorted(address.lower() for address in params.get("to") or []))
+    return "spark-" + hashlib.sha256(f"{key}|{kind}|{to}".encode()).hexdigest()
+
+
 def _send_with_retry(params, kind: str = ""):
     """Send through Resend, trying again when it cannot be reached.
 
@@ -433,14 +467,29 @@ def _send_with_retry(params, kind: str = ""):
     accept returns the first send instead of emailing the person twice.
     Rejections (bad key, invalid address) are not retried.
     """
-    options = {"idempotency_key": f"spark-{uuid.uuid4()}"}
+    options = {"idempotency_key": _idempotency_key(params, kind)}
     unsure = False
     for wait in (*_RESEND_RETRY_WAITS, None):
         try:
             return resend.Emails.send(params, options)
         except Exception as exc:
+            reason = getattr(exc, "error_type", None)
+            if reason == "invalid_idempotent_request" and _message_key.get():
+                # Resend has this message from an earlier try, with other words
+                # in it (a time, a link). Staff get this one by email.
+                logger.error(
+                    "Resend already had this email (%s) from an earlier try that got "
+                    "no answer, so it was not sent again. Check in Resend that the "
+                    "first one arrived.",
+                    kind,
+                )
+                return {"id": "sent-by-an-earlier-try"}
             # One try without an answer is enough, whatever the last one says.
-            unsure = unsure or may_have_gone_out(exc)
+            unsure = (
+                unsure
+                or may_have_gone_out(exc)
+                or reason == "concurrent_idempotent_requests"
+            )
             if wait is None or not _is_resend_transport_error(exc):
                 setattr(exc, "may_have_gone_out", unsure)
                 raise

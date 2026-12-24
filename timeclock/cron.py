@@ -63,4 +63,4 @@ class ClockLinksCronView(View):
                 {"ok": False, "error": type(exc).__name__, "detail": str(exc)[:500], "log": out.getvalue()},
                 status=500,
             )
-        return JsonResponse({"ok": True, "log": out.getvalue()})
+        return JsonResponse({"ok": True, "apply": kwargs["apply"], "log": out.getvalue()})

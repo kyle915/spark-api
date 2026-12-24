@@ -12,6 +12,7 @@ from django.test import Client
 from django.utils import timezone
 
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
+from digest.models import from_next_brand, record_cron_run, remember_next_brand
 from events import geocoding
 from events.models import Event, EventType, Request, RequestType
 from recaps import models as recap_models
@@ -186,6 +187,15 @@ class TestTime(AmbassadorsGraphQLTestCase):
         ):
             assert "2 left for the next run" in _fire("geocode-events")["log"]
         assert look_up.call_count == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_next_run_starts_where_the_last_one_stopped():
+    assert from_next_brand("a-job", [3, 1, 2]) == [1, 2, 3]
+    remember_next_brand("a-job", 2)
+    record_cron_run("a-job", status=200)
+    assert from_next_brand("a-job", [3, 1, 2]) == [2, 3, 1]
+    assert from_next_brand("another-job", [3, 1, 2]) == [1, 2, 3]
 
 
 @pytest.mark.parametrize(

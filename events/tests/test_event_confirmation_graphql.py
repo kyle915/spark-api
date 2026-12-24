@@ -28,6 +28,7 @@ from django.utils import timezone as djtz
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events.models import EventConfirmation, EventConfirmationSend
 from tenants.management.commands.onboard_torch_products import torch_product_options
+from utils.tests.mail_service import mail_service
 
 SEND_PATH = "events.event_confirmations.EventConfirmationMailer.send_now"
 
@@ -288,6 +289,23 @@ class TestEventConfirmationGraphQL(AmbassadorsGraphQLTestCase):
         assert send.call_count == 0
         assert await sync_to_async(EventConfirmation.objects.count)() == 1
         assert await sync_to_async(EventConfirmationSend.objects.count)() == 0
+
+    @pytest.mark.asyncio
+    async def test_staff_are_not_told_emailed_when_nobody_knows(self):
+        with mail_service() as mail:
+            mail.down = True
+            unsure = await self._run(
+                SEND_MUTATION, {"input": self._payload(baEmail="ba@shopper-test.co")}
+            )
+            mail.down = False
+            sure = await self._run(
+                SEND_MUTATION, {"input": self._payload(baEmail="other@shopper-test.co")}
+            )
+        unsure, sure = (r.data["sendEventConfirmation"] for r in (unsure, sure))
+        assert unsure["success"] is True and sure["success"] is True
+        assert "emailed to" not in unsure["message"]
+        assert "Please check" in unsure["message"]
+        assert "emailed to other@shopper-test.co" in sure["message"]
 
     @pytest.mark.asyncio
     async def test_overnight_shift_rolls_the_end_to_the_next_day(self):

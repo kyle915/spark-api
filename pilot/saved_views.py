@@ -30,7 +30,7 @@ from pilot.report_mail import over_daily_limit
 from tenants.models import Tenant, parse_recipient_emails
 from utils.csv_safety import safe_csv_row
 from utils.mailer import may_have_gone_out
-from utils.send_once import ALREADY_SENT, SENT, NotAccepted, send_once
+from utils.send_once import ALREADY_SENT, NO_ANSWER_NOTE, SENT, NotAccepted, send_once
 
 logger = logging.getLogger(__name__)
 
@@ -782,7 +782,7 @@ def send_saved_report_view_digest(
         csv_text=csv_text,
         csv_filename=filename,
     )
-    note = ""
+    note = "Mail provider did not accept delivery."
     try:
         if once_key:
             result = send_once(
@@ -813,13 +813,14 @@ def send_saved_report_view_digest(
         # A person who pressed Send reads the error instead.
         if not once_key or not may_have_gone_out(exc):
             raise
+        # The next run of the day sends it as the same email: no second copy.
         logger.exception("Saved view digest may have gone out, view=%s", view.pk)
-        sent, note = True, "The mail service did not answer, so it may not have arrived."
+        sent, note = False, NO_ANSWER_NOTE
     now = timezone.now()
     if sent is True:
         view.last_sent_at = now
         view.last_send_status = "sent"
-        view.last_send_error = note
+        view.last_send_error = ""
         view.save(
             update_fields=[
                 "last_sent_at",
@@ -836,7 +837,7 @@ def send_saved_report_view_digest(
         }
 
     view.last_send_status = "failed"
-    view.last_send_error = "Mail provider did not accept delivery."
+    view.last_send_error = note
     view.save(update_fields=["last_send_status", "last_send_error", "updated_at"])
     return {
         "status": "failed",

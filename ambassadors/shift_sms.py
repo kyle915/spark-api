@@ -333,8 +333,8 @@ def _event_zone(event) -> ZoneInfo | None:
     return resolve_zoneinfo(getattr(event, "timezone", None))
 
 
-def _day_or_night_zone(event) -> ZoneInfo:
-    """The zone that says whether it is day or night at the event.
+def _day_or_night_zone(event) -> ZoneInfo | None:
+    """The zone that says whether it is day or night at the event, if known.
 
     A walk-in shift has a state and no time zone. Its state's main zone is
     close enough to keep a text out of the night, but not to print an hour:
@@ -342,16 +342,23 @@ def _day_or_night_zone(event) -> ZoneInfo:
     """
     from utils.tz import iana_for_us_state
 
-    state = getattr(getattr(event, "state", None), "code", None)
-    return _event_zone(event) or ZoneInfo(iana_for_us_state(state) or _FALLBACK_TZ)
+    if zone := _event_zone(event):
+        return zone
+    state = (getattr(getattr(event, "state", None), "code", None) or "").strip().upper()
+    # Most of Kentucky is on Eastern time; the shared table has it as Central.
+    name = "America/New_York" if state == "KY" else iana_for_us_state(state)
+    return ZoneInfo(name) if name else None
 
 
 def quiet_now(event, now) -> bool:
     """9 PM to 8 AM where the event is: a message that can wait should.
+    When nothing says where that is, it has to be day on both coasts.
     Never, unless TEXT_QUIET_HOURS_ENABLED."""
     if not getattr(settings, "TEXT_QUIET_HOURS_ENABLED", False):
         return False
-    return now.astimezone(_day_or_night_zone(event)).hour not in TEXT_HOURS
+    zone = _day_or_night_zone(event)
+    zones = [zone] if zone else [ZoneInfo("America/New_York"), ZoneInfo("America/Los_Angeles")]
+    return any(now.astimezone(each).hour not in TEXT_HOURS for each in zones)
 
 
 def _clock(dt, zone: ZoneInfo) -> str:
@@ -834,17 +841,18 @@ def _recap_candidates(now):
         ):
             continue
         age = now - finished
-        zone = _day_or_night_zone(event)
+        zone = _day_or_night_zone(event) or ZoneInfo(_FALLBACK_TZ)
         local_now = now.astimezone(zone)
         next_day = local_now.date() > finished.astimezone(zone).date()
         # With quiet hours, a shift that ended late gets the morning text only.
-        too_late = quiet_now(event, now) or (
+        quiet = quiet_now(event, now)
+        too_late = quiet or (
             next_day and getattr(settings, "TEXT_QUIET_HOURS_ENABLED", False)
         )
         if age <= RECAP_DUE_MAX_AGE and not too_late:
             kind = ShiftSms.KIND_RECAP_DUE
         elif age <= RECAP_MORNING_MAX_AGE:
-            if local_now.hour not in MORNING_HOURS or not next_day:
+            if local_now.hour not in MORNING_HOURS or not next_day or quiet:
                 continue
             kind = ShiftSms.KIND_RECAP_MORNING
         else:
@@ -855,6 +863,13 @@ def _recap_candidates(now):
         if event_id in dismissed_events or (ambassador_id, event_id) in dismissed_pairs:
             continue
         yield kind, ambassador, event
+
+
+def unchanged(row, *fields: str):
+    """The row as this run read it: empty once another run has changed it."""
+    from ambassadors.models import ShiftSms
+
+    return ShiftSms.objects.filter(id=row.id, **{name: getattr(row, name) for name in fields})
 
 
 def send_shift_sms(
@@ -1039,9 +1054,7 @@ def send_shift_sms(
                     counts["held_opt_out_unknown"] += 1
                     continue
                 if arrived:
-                    ShiftSms.objects.filter(
-                        id=retry_row.id, status=ShiftSms.STATUS_RETRY
-                    ).update(
+                    unchanged(retry_row, "status").update(
                         status=ShiftSms.STATUS_SENT, error="", sent_at=retry_row.created_at
                     )
                     counts["already_sent"] += 1
@@ -1051,11 +1064,7 @@ def send_shift_sms(
                 # Claim the retry atomically: the row goes back to pending with
                 # one more attempt counted, and only if no other run got there
                 # first — so an overlapping run cannot send it a second time.
-                claimed = ShiftSms.objects.filter(
-                    id=retry_row.id,
-                    status=ShiftSms.STATUS_RETRY,
-                    attempts=retry_row.attempts,
-                ).update(
+                claimed = unchanged(retry_row, "status", "attempts").update(
                     status=ShiftSms.STATUS_PENDING,
                     attempts=F("attempts") + 1,
                     to_number=to,
@@ -1069,9 +1078,7 @@ def send_shift_sms(
                 row.status = ShiftSms.STATUS_PENDING
                 row.attempts = attempts
             elif moved_row is not None:
-                claimed = ShiftSms.objects.filter(
-                    id=moved_row.id, created_at=moved_row.created_at
-                ).update(
+                claimed = unchanged(moved_row, "created_at").update(
                     status=ShiftSms.STATUS_PENDING,
                     attempts=1,
                     created_at=now,

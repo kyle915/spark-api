@@ -11,6 +11,7 @@ from django.utils import timezone
 from pilot.envelopes import SavedViewDigestMailer
 from pilot.models import SavedReportView
 from pilot.saved_views import send_saved_report_view_digest
+from utils.abuse.models import AuditLogEntry
 from utils.tests.client_access_base import ClientAccessCase
 
 
@@ -71,15 +72,25 @@ class TestSavedViewDigestJob(ClientAccessCase):
         assert self._run() == (["one"], "")
         assert self._run() == ([], "")
 
-    def test_a_report_that_may_have_gone_out_is_not_sent_again(self, caplog):
+    def test_a_report_without_an_answer_is_sent_again_as_the_same_one(self, caplog):
         no_answer = TimeoutError("no answer")
         setattr(no_answer, "may_have_gone_out", True)
         self.answers = {"two": no_answer}
-        assert self._run() == (["one", "three", "two"], "")
+        sent, error = self._run()
+        assert sent == ["one", "three", "two"]
+        assert "failed=1" in error
         # An error is what staff are emailed about.
         assert [r for r in caplog.records if r.levelname == "ERROR"]
-        assert "may not have arrived" in self._status("two")[1]
+        status, note = self._status("two")
+        assert status == "failed" and "may not have arrived" in note
+        # Google starts the job again after a minute. That the mail service takes
+        # it for the same email is tested in utils/tests/test_send_once.py.
+        self.answers = {}
+        assert self._run() == (["two"], "")
+        assert self._status("two") == ("sent", "")
         assert self._run() == ([], "")
+        [entry] = AuditLogEntry.objects.filter(operation__startswith=f"{self.views['two'].pk}:")
+        assert entry.params["unsure_since"]
 
     def test_a_run_that_stopped_while_sending_does_not_send_it_again(self):
         self.answers = {name: KeyboardInterrupt() for name in self.views}

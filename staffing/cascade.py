@@ -32,7 +32,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from ambassadors.models import Ambassador, AmbassadorEvent, Attendance
+from ambassadors.models import Ambassador, AmbassadorEvent
 from ambassadors.shift_sms import (
     MAX_SEND_ATTEMPTS,
     QuoSendError,
@@ -46,7 +46,7 @@ from ambassadors.shift_sms import (
 )
 from events.cancelled import active_event_q
 from events.models import Event
-from staffing.late_shifts import checked_in_elsewhere, tell_staff, told_before
+from staffing.late_shifts import check_ins_on, checked_in_elsewhere, tell_staff, told_before
 from staffing.matching import compute_smart_ba_matches
 from staffing.models import NoShowCascadeAlert
 from tenants.models import ARCHIVED_NAME_PREFIX
@@ -164,7 +164,10 @@ def _send_sms_fail_open(
     now_iso: str,
     dry_run: bool,
     ambassador: Ambassador | None = None,
+    maybe_sent: tuple[str, datetime] | None = None,
 ) -> dict[str, Any]:
+    """``maybe_sent`` is an earlier text (its words, and when) that nobody knows
+    arrived. When Quo has it, that was the text and nothing more is sent."""
     normalized = normalize_us_phone(phone)
     recipient = normalized or recipient_label
     if dry_run:
@@ -231,6 +234,28 @@ def _send_sms_fail_open(
             "detail": "Quo conversation shows STOP",
             "at": now_iso,
         }
+    if maybe_sent is not None:
+        try:
+            arrived = quo_has_text(normalized, *maybe_sent)
+        except Exception:  # noqa: BLE001 — hold the text; fail open with audit
+            logger.warning("could not look for an earlier text in Quo", exc_info=True)
+            return {
+                "channel": "sms",
+                "recipient": normalized,
+                "role": role,
+                "status": "held_maybe_sent",
+                "detail": "An earlier text may have arrived; SMS held",
+                "at": now_iso,
+            }
+        if arrived:
+            return {
+                "channel": "sms",
+                "recipient": normalized,
+                "role": role,
+                "status": "sent",
+                "detail": "Found in Quo: an earlier try did arrive",
+                "at": now_iso,
+            }
     asked_at = timezone.now()
     try:
         msg_id = send_quo_sms(to=normalized, body=body)
@@ -645,9 +670,7 @@ def evaluate_noshow_cascades(
     # booked is also here when that number checked in.
     checked_in_phones: set[tuple[str, int]] = set()
     if all_event_ids:
-        for amb_id, event_id, phone in Attendance.objects.filter(
-            event_id__in=all_event_ids, ambassador_id__isnull=False
-        ).values_list("ambassador_id", "event_id", "ambassador__phone"):
+        for amb_id, phone, event_id in check_ins_on(all_event_ids):
             checked_in_pairs.add((int(amb_id), int(event_id)))
             number = normalize_us_phone(phone)
             if number:

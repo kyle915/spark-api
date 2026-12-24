@@ -77,7 +77,14 @@ from recaps.tenant_overview import (
 )
 from tenants.models import Tenant, monthly_report_subscriber_emails
 from utils.mailer import may_have_gone_out
-from utils.send_once import ALREADY_SENT, NOBODY, already_sent, ops_day, send_once
+from utils.send_once import (
+    ALREADY_SENT,
+    HOW_TO_FINISH,
+    NOBODY,
+    already_sent,
+    ops_day,
+    send_once,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -341,17 +348,17 @@ class Command(BaseCommand):
         if failed:
             problems.append(
                 f"{len(failed)} report(s) for {period_label} failed "
-                f"(tenant ids {', '.join(map(str, failed))}). Each error is in the "
-                "log. Start the job again to send only the ones that did not go out."
+                f"(tenant ids {', '.join(map(str, failed))}). Each error is in the log."
             )
         if unsure:
             problems.append(
                 f"{len(unsure)} report(s) for {period_label} may have gone out: the "
-                f"mail service never said (tenant ids {', '.join(map(str, unsure))}). "
-                "Ask the client, then send it again with --resend --tenant."
+                f"mail service never said (tenant ids {', '.join(map(str, unsure))})."
             )
         if problems:
-            raise CommandError(" ".join(problems))
+            raise CommandError(
+                f"{' '.join(problems)} {HOW_TO_FINISH} with --tenant and --resend."
+            )
 
     @staticmethod
     def _pdf_filename(tenant: Tenant, year: int, month: int) -> str:

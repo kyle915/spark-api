@@ -23,15 +23,24 @@ from jobs.envelopes import _build_ambassador_job_email_context
 from jobs.models import AmbassadorJob
 from jobs.tasks import (
     REMINDER_EMAIL_MAX_ATTEMPTS,
+    reminder_email_due_q,
     send_ambassador_job_15m_reminder_push,
     send_ambassador_job_24h_reminder,
     send_ambassador_job_3h_reminder,
 )
 from jobs.tests.test_tasks_event_reminders import BaseReminderTestCase
 from utils.tests.db_drop import end_this_connection
+from utils.tests.mail_service import mail_service
 
 MAILER_24H = "jobs.tasks.AmbassadorEventReminderMailer.send_now"
 MAILER_3H = "jobs.tasks.AmbassadorEventReminder3HoursMailer.send_now"
+
+
+def test_the_search_for_due_emails_compiles():
+    due = reminder_email_due_q("reminder_3h_attempts", datetime.now(dt_timezone.utc))
+    query = AmbassadorJob.objects.filter(due).query
+    sql, _ = query.get_compiler("default").as_sql()
+    assert sql.count('"updated_at" <=') == REMINDER_EMAIL_MAX_ATTEMPTS - 1
 
 
 @pytest.mark.django_db(transaction=True)
@@ -190,13 +199,6 @@ class TestFailedReminderEmailIsRetried(BaseReminderTestCase):
         [told] = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
         assert told.startswith("Giving up on")
 
-    def test_the_search_for_due_emails_compiles(self):
-        from jobs.tasks import reminder_email_due_q
-
-        due = reminder_email_due_q("reminder_3h_attempts", datetime.now(dt_timezone.utc))
-        sql = str(AmbassadorJob.objects.filter(due).query)
-        assert sql.count('"updated_at" <=') == REMINDER_EMAIL_MAX_ATTEMPTS - 1
-
     @patch(MAILER_24H, return_value=False)
     def test_retries_stop_at_the_cap(self, send):
         aj = self._build_ambassador_job(
@@ -225,16 +227,41 @@ class TestFailedReminderEmailIsRetried(BaseReminderTestCase):
         aj.refresh_from_db()
         assert aj.reminder_sent_at == now
 
-    @patch(MAILER_24H)
-    def test_an_email_that_may_have_gone_out_is_not_sent_again(self, send):
-        send.side_effect = OSError("no answer")
-        setattr(send.side_effect, "may_have_gone_out", True)
+    @pytest.mark.parametrize("took_it", [True, False])
+    @pytest.mark.parametrize("starts_in", [20, 2])
+    def test_an_email_without_an_answer_is_sent_again_and_arrives_once(
+        self, starts_in, took_it
+    ):
+        """The mail service answers with a server error. Nobody can tell whether
+        it took the email, so the next pass sends the same one again."""
+        aj = self._build_ambassador_job(
+            event_start_time=datetime.now(dt_timezone.utc) + timedelta(hours=starts_in)
+        )
+        user = aj.ambassador.user
+        user.email = "reminded@shopper-test.co"
+        user.save(update_fields=["email"])
+        with mail_service() as mail:
+            mail.down, mail.takes_it = True, took_it
+            call_command("send_ambassador_job_reminders", stdout=StringIO())
+            mail.down = False
+            for _ in range(2):
+                self._minutes_pass(aj, 10)
+                call_command("send_ambassador_job_reminders", stdout=StringIO())
+            assert mail.to() == [user.email]
+
+    def test_staff_hear_when_nobody_knows_whether_it_arrived(self, caplog):
         aj = self._build_ambassador_job(
             event_start_time=datetime.now(dt_timezone.utc) + timedelta(hours=20)
         )
-        call_command("send_ambassador_job_reminders", stdout=StringIO())
-        call_command("send_ambassador_job_reminders", stdout=StringIO())
-        assert send.call_count == 1
+        no_answer = OSError("no answer")
+        setattr(no_answer, "may_have_gone_out", True)
+        with patch(MAILER_24H, side_effect=no_answer) as send:
+            for _ in range(REMINDER_EMAIL_MAX_ATTEMPTS + 1):
+                call_command("send_ambassador_job_reminders", stdout=StringIO())
+                self._minutes_pass(aj, 60)
+        assert send.call_count == REMINDER_EMAIL_MAX_ATTEMPTS
+        [told] = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert told.startswith("Giving up on")
 
 
 @pytest.mark.django_db(transaction=True)

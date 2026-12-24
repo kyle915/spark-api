@@ -47,6 +47,7 @@ from events import models as event_models
 from recaps import client_report
 from recaps import models as recap_models
 from tenants.management.commands import send_scheduled_client_reports as cmd_mod
+from utils.abuse.models import AuditLogEntry
 
 
 def _at(year: int, month: int, day: int = 10):
@@ -438,11 +439,17 @@ class TestScheduledClientReports(AmbassadorsGraphQLTestCase):
             self._run(answer=False)
         assert len(self._run()) == 1
 
-    def test_a_report_that_may_have_gone_out_is_not_sent_again(self):
+    def test_a_report_without_an_answer_is_sent_again_as_the_same_one(self):
         lost = TimeoutError("no answer")
         setattr(lost, "may_have_gone_out", True)
-        with pytest.raises(CommandError, match="may have gone out.*--resend"):
+        with pytest.raises(CommandError, match="may have gone out.*Start the job again"):
             self._run(answer=lost)
+        [entry] = AuditLogEntry.objects.filter(kind=cmd_mod.SENT_KIND)
+        assert entry.params["unsure_since"]
+        first = entry.params["message"]
+        assert len(self._run()) == 1
+        entry.refresh_from_db()
+        assert entry.params["message"] == first  # so nobody gets a second copy
         assert self._run() == []
 
     def test_a_month_is_not_sent_before_it_is_over(self):

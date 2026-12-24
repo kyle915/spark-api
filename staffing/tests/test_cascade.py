@@ -12,6 +12,7 @@ from ambassadors.checkin_web import get_or_create_checkin_ambassador
 from ambassadors.models import AmbassadorEvent, Attendance, Source
 from ambassadors.tests.base import AmbassadorsGraphQLTestCase
 from events.models import Request, TimeZone
+from recaps.tenant_ba_leaderboard import tenant_ba_leaderboard
 from staffing import late_shifts
 from staffing.cascade import (
     _send_sms_fail_open,
@@ -22,6 +23,7 @@ from staffing.matching import _checkin_reliability_by_ambassador
 from staffing.models import NoShowCascadeAlert
 from tenants.models import Tenant
 from utils.tests.db_drop import end_this_connection
+from utils.tests.mail_service import mail_service
 
 STAFF_LIST = [
     "events@igniteproductions.co",
@@ -191,6 +193,7 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
                 ADMIN_FRONTEND_URL="https://admin.example.test",
             ),
             patch("utils.mailer.Mailer.send_now", autospec=True, side_effect=send_now),
+            patch("utils.send_once.timezone.now", return_value=self.now),
             patch("staffing.cascade.compute_smart_ba_matches") as backups,
             patch("staffing.cascade.send_quo_sms") as text,
             patch("pilot.webhooks.dispatch_webhook_event") as client_system,
@@ -463,18 +466,47 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
     def test_an_email_that_was_refused_is_sent_again(self):
         summary, mails = self._check(send=OSError("could not connect"))
         assert (summary["triggered"], summary["not_sent"], len(mails)) == (0, 1, 1)
-        assert len(self._check()[1]) == 1
-        assert len(self._check()[1]) == 0
+        assert self._later(10) == 1
+        assert self._later(10) == 0
 
-    def test_an_email_that_may_have_gone_out_is_not_sent_again(self):
-        no_answer = OSError("no answer")
-        setattr(no_answer, "may_have_gone_out", True)
-        assert len(self._check(send=no_answer)[1]) == 1
-        assert len(self._check()[1]) == 0
+    def _later(self, minutes, **kwargs):
+        """The check this much later; how many emails it handed over."""
+        self.now += timedelta(minutes=minutes)
+        return len(self._check(**kwargs)[1])
 
-    def test_a_refused_email_is_tried_three_times_at_most(self):
-        refused = OSError("could not connect")
-        assert [len(self._check(send=refused)[1]) for _ in range(5)] == [1, 1, 1, 0, 0]
+    @pytest.mark.parametrize("took_it", [True, False])
+    def test_an_email_without_an_answer_is_sent_again_and_arrives_once(self, took_it):
+        with (
+            override_settings(CHECKIN_HOURS_NOTIFY_EMAILS=STAFF_LIST[:1]),
+            mail_service() as mail,
+        ):
+            for minutes, down in ((0, True), (10, False), (20, False)):
+                mail.down, mail.takes_it = down, took_it
+                now = self.now + timedelta(minutes=minutes)
+                with patch("utils.send_once.timezone.now", return_value=now):
+                    evaluate_noshow_cascades(now=now, tenant_id=self.tenant.id)
+            assert mail.to() == STAFF_LIST[:1]
+
+    @pytest.mark.parametrize("unsure", [False, True])
+    def test_the_tries_are_spread_over_two_hours(self, unsure, caplog):
+        """A half-hour outage must not use them up."""
+        error = OSError("no")
+        setattr(error, "may_have_gone_out", unsure)
+        errors = []
+        tried = []
+        for minute in range(0, 170, 10):
+            if self._later(10 if minute else 0, send=error):
+                tried.append(minute)
+            errors.append(
+                len([r for r in caplog.records if "Staff were not told" in r.getMessage()])
+            )
+        assert tried == [0, 10, 30, 60, 120]
+        assert errors == [0] * 12 + [1] * 5
+
+    def test_the_tries_stop_when_the_person_checks_in(self):
+        assert len(self._check(send=OSError("could not connect"))[1]) == 1
+        self._check_in(self._on_the_web("(555) 555-0100"))
+        assert [self._later(minutes) for minutes in (10, 20, 30)] == [0, 0, 0]
 
     def test_one_refused_email_does_not_stop_the_next_shift(self):
         self._book("Jordan", event=self._another_event(start_time=self.now - timedelta(hours=1)))
@@ -494,8 +526,8 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
     def test_a_second_try_that_stops_halfway_is_not_repeated(self):
         self._check(send=OSError("could not connect"))
         with pytest.raises(KeyboardInterrupt):
-            self._check(send=KeyboardInterrupt())
-        assert self._check()[1] == []
+            self._later(10, send=KeyboardInterrupt())
+        assert self._later(60) == 0
 
     def test_a_refused_email_is_not_lost_when_the_database_drops(self):
         def refuse():
@@ -503,7 +535,7 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
             return False
 
         assert len(self._check(send=refuse)[1]) == 1
-        assert len(self._check()[1]) == 1
+        assert self._later(10) == 1
 
     @pytest.mark.parametrize("addresses", [["ops@igniteproductions.co"], ["ops@example.com"]])
     def test_an_email_nobody_got_is_a_failed_run(self, settings, addresses, caplog):
@@ -552,6 +584,39 @@ class TestNoShowCascade(AmbassadorsGraphQLTestCase):
         assert not (shift_text.called or backup_text.called)
         assert not NoShowCascadeAlert.objects.exists()
 
+    def test_a_missed_shift_gives_no_hours_on_the_leaderboard(self, settings):
+        """The ten-minute job finds the late ones; the leaderboard is read after
+        the shift. One person came, on the profile that web check-in made."""
+        settings.INTERNAL_CRON_SECRET = "key"
+        settings.CHECKIN_HOURS_NOTIFY_EMAILS = STAFF_LIST
+        type(self.event).objects.filter(pk=self.event.pk).update(
+            end_time=self.event.start_time + timedelta(hours=4)
+        )
+        came = self._book(
+            "Jordan",
+            ambassador=self.create_ambassador(
+                user=self.create_user("jordan", "jordan@example.com", self.roles["ambassador"]),
+                phone="5555550122",
+            ),
+        ).ambassador
+        with patch("utils.mailer.MailDrivers.send", autospec=True, return_value=True) as send:
+            answer = Client().post(
+                "/internal/cron/shift-ops-tick?dry_run=false",
+                headers={"X-Cron-Secret": "key"},
+            )
+        assert (answer.status_code, send.call_count) == (200, 1)
+        self._check_in(self._on_the_web("(555) 555-0122"))
+
+        with patch(
+            "recaps.tenant_ba_leaderboard.timezone.now",
+            return_value=self.now + timedelta(hours=6),
+        ):
+            hours = {
+                row["ba_id"]: row["hours_worked"] for row in tenant_ba_leaderboard(self.tenant.id)
+            }
+
+        assert (hours[self.ba.id], hours[came.id]) == (0.0, 4.0)
+
     def test_the_log_names_nobody_when_replies_cannot_be_read(self, caplog):
         with (
             patch("staffing.cascade.sms_configured", return_value=True),
@@ -576,6 +641,7 @@ def test_the_late_shift_queries_compile():
         late_shifts.recent_check_ins({1}, now, now),
         late_shifts.booked_shifts({1}, {2}),
         late_shifts.told_since(now),
+        late_shifts.check_ins_on({2}),
     ):
         sql, _ = query.query.get_compiler("default").as_sql()
         assert "SELECT" in sql

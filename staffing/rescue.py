@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from html import escape
 from typing import Any
 
@@ -39,9 +40,17 @@ SHIFT_CONFIRM_TOKEN_SALT = "staffing.shift_confirm.v1"
 SHIFT_CONFIRM_TOKEN_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
-def mint_shift_confirm_token(ambassador_event_id: int, ambassador_id: int) -> str:
+def mint_shift_confirm_token(
+    ambassador_event_id: int, ambassador_id: int, *, at: datetime | None = None
+) -> str:
+    """The link is good for seven days after ``at`` (now). The same ``at`` gives
+    the same link, so a message that is sent again keeps its words."""
     signer = signing.TimestampSigner(salt=SHIFT_CONFIRM_TOKEN_SALT)
-    return signer.sign(f"{int(ambassador_event_id)}:{int(ambassador_id)}")
+    value = f"{int(ambassador_event_id)}:{int(ambassador_id)}"
+    if at is None:
+        return signer.sign(value)
+    stamp = signing.b62_encode(int(at.timestamp()))
+    return signing.Signer(salt=SHIFT_CONFIRM_TOKEN_SALT).sign(f"{value}:{stamp}")
 
 
 def verify_shift_confirm_token(token: str) -> tuple[int, int] | None:

@@ -32,6 +32,7 @@ from pilot.pos_presets import POS_PRESETS, list_pos_presets
 from pilot.workspaces import ensure_workspace_profile, upsert_workspace_membership
 from tenants.models import Role, Tenant, User
 from tenants.tests.base import ensure_role
+from utils.tests.mail_service import mail_service
 
 
 def _mk_user(email: str, role_slug: str = Role.CLIENT_SLUG) -> User:
@@ -259,6 +260,26 @@ class PosAutomationAndBuyerDigestTests(TestCase):
         self.assertEqual(run(period_end="2026-10-18"), 1)
         with patch("utils.send_once.timezone.now", return_value=timezone.now() + timedelta(days=7)):
             self.assertEqual(run(), 1)
+
+    def test_a_buyer_digest_without_an_answer_arrives_once_when_the_job_starts_again(self):
+        """The error says to start the job again, so that has to work."""
+        set_buyer_weekly_digest(
+            self.access, enabled=True, recipient_emails="buyer@shopper-test.co"
+        )
+        for week, took_it in enumerate((True, False)):
+            now = timezone.now() + timedelta(days=7 * week)
+            with (
+                self.subTest(took_it=took_it),
+                patch("utils.send_once.timezone.now", return_value=now),
+                mail_service() as mail,
+            ):
+                mail.down, mail.takes_it = True, took_it
+                with self.assertRaisesRegex(CommandError, "Start the job again within a day"):
+                    call_command("send_weekly_buyer_digest", force=True, stdout=StringIO())
+                mail.down = False
+                for _ in range(2):
+                    call_command("send_weekly_buyer_digest", force=True, stdout=StringIO())
+                self.assertEqual(mail.to(), ["buyer@shopper-test.co"])
 
     def test_buyer_digest_skipped_when_opted_out(self):
         result = send_buyer_digest_for_tenant(self.tenant, force=True)

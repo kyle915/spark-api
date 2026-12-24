@@ -24,7 +24,7 @@ from jobs.notification_rules import (
     _to_utc_aware,
 )
 from utils.db import write_through_a_drop
-from utils.mailer import may_have_gone_out
+from utils.mailer import same_message
 from utils.onesignal import (
     OneSignalError,
     one_signal_client,
@@ -723,17 +723,21 @@ def _send_ambassador_job_exact_reminder(
     if not _claim_reminder(ambassador_job, reminder_field):
         return 0
     try:
-        delivered = mailer.send_now()
-    except Exception as exc:  # noqa: BLE001 — a failed try is retried, not fatal
+        # A try without an answer may have arrived. The next one is the same
+        # message to the mail service, so nobody gets it twice.
+        with same_message(
+            f"job-reminder:{ambassador_job.pk}:{reminder_field}:"
+            f"{current_trigger_at_utc.isoformat()}"
+        ):
+            delivered = mailer.send_now()
+    except Exception:  # noqa: BLE001 — a failed try is retried, not fatal
         logger.warning(
             "%s reminder email raised for ambassador_job=%s",
             reminder_label,
             ambassador_job_id,
             exc_info=True,
         )
-        # No answer from the mail service: it may have gone out, so it stays
-        # stamped rather than go out twice.
-        delivered = may_have_gone_out(exc)
+        delivered = False
 
     if delivered is False:
         # Not sent: count the try, so a permanently failing address stops

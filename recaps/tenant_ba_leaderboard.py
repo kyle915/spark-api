@@ -59,6 +59,7 @@ Everything here is synchronous Django ORM — the GraphQL resolver in
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import timedelta
 import logging
 
 from django.db.models import Avg, Count, Exists, OuterRef, Q, Sum
@@ -84,6 +85,7 @@ from recaps.types import (
     _samples_given_from_fields,
     _sold_units_from_fields,
 )
+from staffing.late_shifts import late_people
 
 log = logging.getLogger(__name__)
 
@@ -735,8 +737,8 @@ def _hours_and_reliability(
 
     * ``hours_worked``: sum of actual ``(last clock_out - first clock_in)``
       durations per ``(event, ambassador)``, falling back to the event's
-      scheduled ``(end_time - start_time)`` for completed/past approved shifts
-      without a no-show alert.
+      scheduled ``(end_time - start_time)`` for completed/past approved shifts,
+      unless the late-ambassador check found that the person did not come.
     * ``reliability_pct``: ``completed / assigned * 100`` (1 dp) across past
       or no-show-alerted approved shifts (``AmbassadorEvent.is_approved=True``),
       where a shift counts as completed when the BA clocked in or filed a
@@ -807,6 +809,10 @@ def _hours_and_reliability(
                 if key not in outs or when > outs[key]:
                     outs[key] = when
 
+        starts = [r[3] for r in approved_rows if r[3] is not None]
+        # The emails about a shift go out from a few hours before its start.
+        late = late_people(min(starts) - timedelta(days=1)) if starts else set()
+
         # Track unique (ba_id, event_id) pairs so duplicate roster rows don't double-count.
         seen_pairs: set[tuple[int, int]] = set()
         assigned_past: dict[int, set[int]] = defaultdict(set)
@@ -825,6 +831,9 @@ def _hours_and_reliability(
             has_att = key in any_attendance
             eff_dt = st or ev_date
             is_past = eff_dt is not None and eff_dt <= now
+            no_show = no_show_at is not None or (
+                (ba_i, ev_i) in late and not has_att and not has_recap
+            )
 
             if is_past or no_show_at is not None or has_att or has_recap:
                 assigned_past[ba_i].add(ev_i)
@@ -841,7 +850,7 @@ def _hours_and_reliability(
                 st is not None
                 and en is not None
                 and en > st
-                and no_show_at is None
+                and not no_show
                 and (is_past or has_recap)
             ):
                 hours_by_ba[ba_i] = (
