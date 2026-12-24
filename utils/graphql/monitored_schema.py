@@ -71,6 +71,12 @@ def _library_words(message: str) -> str:
     return re.split(r"['\"{]", text, maxsplit=1)[0].strip()
 
 
+def _field(error) -> str:
+    """The schema's name for the field that failed."""
+    name = getattr(next(iter(getattr(error, "nodes", None) or ()), None), "name", None)
+    return getattr(name, "value", "")
+
+
 def expected_words(error) -> str:
     """One line for an error that is normal traffic. ``str(error)`` would add a
     copy of the request, so this never uses it."""
@@ -140,4 +146,5 @@ class MonitoredJwtSchema(JwtSchema):
                 getattr(error, "path", None),
                 shorter(str(error.message), _MESSAGE),
                 exc_info=(type(original), original, original.__traceback__),
+                extra={"graphql_field": _field(error)},
             )
