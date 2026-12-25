@@ -366,7 +366,7 @@ class TestTorchRetailStateRouting(EventsGraphQLTestCase):
                 new_callable=AsyncMock,
             ),
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now",
                 new=_record_send,
             ),
         ):

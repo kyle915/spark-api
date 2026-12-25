@@ -327,11 +327,12 @@ def _render_and_store_recap_pdf_sync(recap, user=None, *, force: bool = False):
         return None
 
 
-async def _ensure_recap_pdf_for_notify(recap) -> None:
+async def _ensure_recap_pdf_for_notify(recap, *, force: bool = False) -> None:
     """Ensure the approve email can attach an APPROVED-badge PDF.
 
     Always refresh when the stored Spark PDF predates approval (or is
     missing). Passing force=False still regenerates stale DRAFT snapshots
-    via ``_pdf_matches_approval_status``.
+    via ``_pdf_matches_approval_status``. ``force=True`` is for an email that
+    goes out later than planned: a photo may have been taken off since.
     """
-    await sync_to_async(_render_and_store_recap_pdf_sync)(recap)
+    await sync_to_async(_render_and_store_recap_pdf_sync)(recap, force=force)

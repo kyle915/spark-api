@@ -211,7 +211,7 @@ class TestTorchPortalRecapNotify(EventsGraphQLTestCase):
             sent.extend(self.to_emails)
 
         with patch(
-            "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+            "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now",
             new=_record_send,
         ):
             async_to_sync(_notify_recap_approved_to_rmm_or_clients)(
@@ -226,7 +226,7 @@ class TestTorchPortalRecapNotify(EventsGraphQLTestCase):
         gb_event = self.create_event(name="GB", tenant=self.girl, address="TX")
         gb_recap = self._make_recap(tenant=self.girl, event=gb_event, name="GB")
         with patch(
-            "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send"
+            "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now"
         ) as mock_send:
             async_to_sync(_notify_recap_approved_to_rmm_or_clients)(gb_recap)
         mock_send.assert_not_called()
@@ -262,7 +262,7 @@ class TestTorchPortalRecapNotify(EventsGraphQLTestCase):
                 new_callable=AsyncMock,
             ) as ensure_pdf,
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send",
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now",
                 new=_record_send,
             ),
         ):
@@ -289,7 +289,7 @@ class TestTorchPortalRecapNotify(EventsGraphQLTestCase):
                 return_value=False,
             ),
             patch(
-                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send"
+                "recaps.mutation_parts.notify.RecapApprovedNotificationMailer.send_now"
             ) as mock_send,
         ):
             async_to_sync(_kick_torch_portal_recap_submit_notify)(ld_recap, "legacy")

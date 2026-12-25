@@ -66,7 +66,8 @@ class NobodyKnows(Exception):
     """The message may have arrived, too long ago to send it again safely."""
 
 
-_NOBODY_KNOWS = "Nobody knows whether it arrived."
+# Written down for a message that was given up, although it may not have arrived.
+NOBODY_KNOWS = "Nobody knows whether it arrived."
 
 
 def ops_day(now: datetime | None = None) -> date:
@@ -90,7 +91,7 @@ def entries_for(kind: str, key: str, tenant_id: int | None):
 def already_sent(kind: str, key: str, *, tenant_id: int | None = None) -> bool:
     """False for one that was given up because nobody knows: ``send_once`` says so."""
     sent = entries_for(kind, key, tenant_id).filter(success=True)
-    return sent.exclude(detail=_NOBODY_KNOWS).exists()
+    return sent.exclude(detail=NOBODY_KNOWS).exists()
 
 
 def claim(
@@ -148,7 +149,7 @@ def claim(
             too_late = since is not None and "unsure_since" not in params
             if too_late and not repeat_after_a_day:
                 AuditLogEntry.objects.filter(pk=last.pk).update(
-                    success=True, detail=_NOBODY_KNOWS
+                    success=True, detail=NOBODY_KNOWS
                 )
                 last = None
         if last is not None:
@@ -281,8 +282,8 @@ def send_once(
     """
     entry = claim(kind, key, tenant_id=tenant_id, again=again)
     if entry is None:
-        if entries_for(kind, key, tenant_id).filter(detail=_NOBODY_KNOWS).exists():
-            raise NobodyKnows(f"{kind} {key}, brand {_brand(tenant_id)}: {_NOBODY_KNOWS}")
+        if entries_for(kind, key, tenant_id).filter(detail=NOBODY_KNOWS).exists():
+            raise NobodyKnows(f"{kind} {key}, brand {_brand(tenant_id)}: {NOBODY_KNOWS}")
         return ALREADY_SENT
     return send_claimed([entry], send)
 

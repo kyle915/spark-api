@@ -236,6 +236,12 @@ class Command(BaseCommand):
             )
         )
 
+        if force and len({recap_kind for recap_kind, _recap in rows}) > 1:
+            raise CommandError(
+                "--force: a legacy and a custom recap both have this number. "
+                "Add --kind, or the wrong brand could get another copy"
+            )
+
         gb_rows = []
         already_rows = []
         send_rows = []
@@ -289,7 +295,7 @@ class Command(BaseCommand):
         send_batch = send_rows[:limit] if limit else send_rows
 
         sent = 0
-        failed = 0
+        not_sent: list[str] = []
         marked_gb = 0
         marked_sent = 0
         last_id = 0
@@ -309,13 +315,19 @@ class Command(BaseCommand):
             elif not mark_girl_beer:
                 for recap_kind, recap, _n in send_batch:
                     try:
-                        _thread_recap_approved_notify(
-                            recap.id, recap_kind, html_only=html_only
+                        # Only a person who asks for another copy gets one to
+                        # somebody who already has it.
+                        asked = {"again": True} if force else {}
+                        outcome = _thread_recap_approved_notify(
+                            recap.id, recap_kind, html_only=html_only, **asked
                         )
-                        sent += 1
+                        if outcome is False:
+                            not_sent.append(f"{recap_kind} #{recap.id}")
+                        else:
+                            sent += 1
                         last_id = recap.id
                     except Exception:
-                        failed += 1
+                        not_sent.append(f"{recap_kind} #{recap.id}")
                         last_id = recap.id
                         logger.exception(
                             "resend_recap_approved_since failed for %s #%s",
@@ -329,7 +341,7 @@ class Command(BaseCommand):
             f"girl_beer={len(gb_rows)} girl_beer_unmarked={len(gb_to_stamp)} "
             f"already_notified={len(already_rows)} "
             f"force_cleared={force_cleared} "
-            f"sent={sent} failed={failed} marked_gb={marked_gb} "
+            f"sent={sent} failed={len(not_sent)} marked_gb={marked_gb} "
             f"marked_sent={marked_sent} last_id={last_id} "
             f"dry_run={dry_run} html_only={html_only} force={force} "
             f"mark_girl_beer={mark_girl_beer} mark_notified={mark_notified} "
@@ -338,3 +350,13 @@ class Command(BaseCommand):
         )
         self.stdout.write(self.style.SUCCESS(summary))
         logger.info("resend_recap_approved_since %s", summary)
+        if not_sent:
+            # All of them here: whoever started the job sees a shortened error.
+            self.stdout.write("Did not go out to everybody: " + ", ".join(not_sent))
+            # So the job that called this ends red. Nothing tries these again.
+            raise CommandError(
+                "Did not go out to everybody. Start this again within a day and "
+                "without --force, it leaves out whoever got it. After a day, look in "
+                "Resend who got it, and send the others the link by hand: "
+                + ", ".join(not_sent)
+            )
